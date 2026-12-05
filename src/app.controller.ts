@@ -1,12 +1,15 @@
 import { Controller, Get } from '@nestjs/common';
 import { AppService } from './app.service.js';
 
-@Controller()
+@Controller("/home")
 export class AppController {
+
+  // injection happend here
   constructor(private readonly appService: AppService) {}
 
   @Get()
   getHello(): string {
+
     return this.appService.getHello();
   }
 }
