@@ -1,6 +1,7 @@
 import { Controller ,Get, Param, ParseIntPipe, Req, Res, UseGuards} from '@nestjs/common';
 import { UsersService } from './users.service.js';
 import type { Response ,Request} from 'express';
+import { AuthGuard } from '@nestjs/passport';
 
 
 
@@ -9,21 +10,14 @@ import type { Response ,Request} from 'express';
 export class UsersController {
   constructor(private readonly usersService: UsersService) {}
 
-  @Get()
-  getUser(@Res() res:Response ,@Req() req:Request){
-    console.log(res.cookie)
-
-    return this.usersService.getUser();
-
+    @UseGuards(AuthGuard('supabase'))
+    @Get("me")
+     getProfile(@Req() req:any) {
+    return req.user;
   }
-  @Get("/:id")
-  getSingleUser(@Param
-    ('id', ParseIntPipe) id:number
-  ){
-    console.log(id)
-    return [{user:"sakib",id:id}]
 
-  }
+ 
+  
 
 
 }
