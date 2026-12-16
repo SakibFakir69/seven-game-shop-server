@@ -1,6 +1,6 @@
 import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { getSupabaseAdmin } from '../supabase/supabase-admin.js';
+import { getSupabaseAdmin } from '../supabase/supabase-admin.util.js';
 import { ROLES_KEY } from './roles.decorator.js';
 
 @Injectable()
@@ -26,17 +26,29 @@ export class RolesGuard implements CanActivate {
 
     const { data, error } = await getSupabaseAdmin()
       .from('users')
-      .select('role')
+      .select('role, status, is_deleted, name, email')
       .eq('id', userId)
-      .single();
+      .maybeSingle();
 
-    if (error || !data) {
+    if (error || !data || data.is_deleted || data.status !== 'active') {
       throw new ForbiddenException('User not found');
     }
 
-    if (!requiredRoles.includes(data.role)) {
+    // super_admin inherits every admin capability, but endpoints explicitly
+    // restricted to super_admin remain super_admin-only.
+    const allowed =
+      data.role === 'super_admin'
+        ? requiredRoles.some((role) => role === 'admin' || role === 'super_admin')
+        : requiredRoles.includes(data.role);
+
+    if (!allowed) {
       throw new ForbiddenException('Insufficient role');
     }
+
+    // Expose the verified profile for downstream interceptors/logging.
+    req.user.role = data.role;
+    req.user.name = data.name;
+    req.user.email = data.email ?? req.user.email;
 
     return true;
   }

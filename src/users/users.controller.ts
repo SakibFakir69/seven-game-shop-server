@@ -22,7 +22,6 @@ export class UsersController {
     return this.usersService.syncProfile(
       req.user.id,
       req.user.email,
-      metadata.provider_id ?? metadata.sub,
       metadata.full_name ?? metadata.name,
       metadata.avatar_url ?? metadata.picture,
       dto.terms_accepted,

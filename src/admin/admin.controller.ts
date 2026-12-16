@@ -1,7 +1,141 @@
-import { Controller } from '@nestjs/common';
-import { AdminService } from './admin.service.js';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
+import { IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
+import { AuthGuard } from '@nestjs/passport';
 
-@Controller('admin')
-export class AdminController {
-  constructor(private readonly adminService: AdminService) {}
+import { RolesGuard } from '../auth/roles.guard.js';
+import { Roles } from '../auth/roles.decorator.js';
+import { OrderService } from '../orders/orders.service.js';
+
+export class OrderActionDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  reason?: string;
+}
+
+export class DeliverOrderDto {
+  /** Specific available PIN to sell for this order. Omit to use oldest stock. */
+  @IsOptional()
+  @IsUUID()
+  pinId?: string;
+}
+
+export class OrderListQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  status?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  search?: string;
+
+  @IsOptional()
+  @IsIn(['bkash', 'nagad', 'bank'])
+  paymentMethod?: 'bkash' | 'nagad' | 'bank';
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{1,4}$/)
+  page?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{1,4}$/)
+  limit?: string;
+}
+
+@Controller('admin/orders')
+@UseGuards(AuthGuard('supabase'), RolesGuard)
+@Roles('admin')
+export class AdminOrderController {
+  constructor(private readonly orders: OrderService) {}
+
+  /**
+   * Orders list.
+   * ?status=pending|submitted|confirmed|delivered|failed|rejected|all
+   * &search=<order number | player UID | trxId | order UUID>
+   * &paymentMethod=bkash|nagad|bank&page=1&limit=20
+   */
+  @Get()
+  list(@Query() query: OrderListQueryDto) {
+    return this.orders.listByStatus({
+      status: query.status,
+      search: query.search,
+      paymentMethod: query.paymentMethod,
+      page: query.page === undefined ? undefined : Number(query.page),
+      limit: query.limit === undefined ? undefined : Number(query.limit),
+    });
+  }
+
+  /** Full order detail with customer, game and package information. */
+  @Get(':id')
+  detail(@Param('id', new ParseUUIDPipe()) id: string) {
+    return this.orders.getAdminOrder(id);
+  }
+
+  /** Complete audit trail for an order. */
+  @Get(':id/history')
+  history(@Param('id', new ParseUUIDPipe()) id: string) {
+    return this.orders.getHistory(id);
+  }
+
+  /** Payment-only history + current payment fields (payment status history). */
+  @Get(':id/payment-history')
+  paymentHistory(@Param('id', new ParseUUIDPipe()) id: string) {
+    return this.orders.getPaymentHistory(id);
+  }
+
+  /** Admin checks the trxId against bKash/Nagad statement and confirms payment. */
+  @Post(':id/confirm')
+  confirm(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Req() req: any,
+  ) {
+    return this.orders.confirm(id, req.user.id);
+  }
+
+  /** Payment is fake/wrong — reject, no top-up happens. */
+  @Post(':id/reject')
+  reject(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Req() req: any,
+    @Body() body: OrderActionDto,
+  ) {
+    // Actor identity must come from the verified JWT, never from the body.
+    return this.orders.reject(id, req.user.id, body.reason);
+  }
+
+  /** Admin has manually topped up the player's account -> mark delivered. */
+  @Post(':id/deliver')
+  deliver(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Req() req: any,
+    @Body() body: DeliverOrderDto,
+  ) {
+    return this.orders.markDelivered(id, req.user.id, {
+      pinId: body?.pinId,
+    });
+  }
+
+  /** Admin couldn't complete the manual top-up. */
+  @Post(':id/fail')
+  fail(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Req() req: any,
+    @Body() body: OrderActionDto,
+  ) {
+    return this.orders.markFailed(id, req.user.id, body.reason);
+  }
 }

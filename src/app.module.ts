@@ -1,12 +1,11 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
 
 import { UsersModule } from './users/users.module.js';
 import { AuthModule } from './auth/auth.module.js';
-import { ProductsModule } from './products/products.module.js';
-import { OrdersModule } from './orders/orders.module.js';
 import { AdminModule } from './admin/admin.module.js';
 import { ConfigModule } from '@nestjs/config';
-import { BannersModule } from './banner/banner.module.js';
+import { BannerModule } from './banner/banner.module.js';
 
 @Module({
   
@@ -14,7 +13,7 @@ import { BannersModule } from './banner/banner.module.js';
  
   imports: [ UsersModule, AuthModule, ProductsModule, OrdersModule, AdminModule,
     ConfigModule.forRoot({isGlobal:true}),
-    BannersModule
+    BannerModule
   ],
 
 })
