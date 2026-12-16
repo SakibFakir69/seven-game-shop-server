@@ -77,7 +77,10 @@ async function bootstrap() {
   app.enableCors(buildCorsOptions());
 
   app.enableCors({ origin: '*' });
-  await app.listen(process.env.PORT ?? 5000);
+
+  app.enableCors(buildCorsOptions());
+
+await app.listen(process.env.PORT ?? 5000, '0.0.0.0');
 }
 
 function buildCorsOptions(): CorsOptions {
@@ -86,7 +89,9 @@ function buildCorsOptions(): CorsOptions {
     .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
-  const allowAll = configured.length === 0 || configured.includes('*');
+  const allowAll =
+  process.env.NODE_ENV !== 'production' &&
+  (configured.length === 0 || configured.includes('*'));
 
   const allowVercelPreviews = /^(1|true|yes)$/i.test(
     process.env.CORS_ALLOW_VERCEL_PREVIEWS ?? '',

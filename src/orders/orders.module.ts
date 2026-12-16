@@ -11,4 +11,4 @@ import { SupabaseModule } from '../supabase/supabase.module.js';
   providers: [OrderService],
   exports: [OrderService],
 })
-export class OrderModule {}
+export class OrdersModule {}
