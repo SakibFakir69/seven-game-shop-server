@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { UserProfile } from './types/profile.type.js';
 import { UpdateProfileDto } from './dto/update-profile.dto.js';
-import { getSupabaseAdmin } from '../supabase/supabase-admin.js';
+import { getSupabaseAdmin } from '../supabase/supabase-admin.util.js';
 
 @Injectable()
 export class UsersService {
@@ -28,11 +28,10 @@ export class UsersService {
   async syncProfile(
     userId: string,
     email: string | undefined,
-    googleId: string | undefined,
     name?: string,
     avatarUrl?: string,
     termsAccepted?: boolean,
-    termsAcceptedAt?: string,
+    _termsAcceptedAt?: string,
   ): Promise<UserProfile> {
     const normalizedEmail = email?.trim();
 
@@ -42,7 +41,13 @@ export class UsersService {
       );
     }
 
-    const resolvedGoogleId = await this.resolveGoogleId(userId, googleId);
+    const safeName =
+      typeof name === 'string' && name.trim()
+        ? name.trim().slice(0, 120)
+        : undefined;
+    const safeAvatarUrl = this.sanitizeAvatarUrl(avatarUrl);
+
+    const resolvedGoogleId = await this.resolveGoogleId(userId);
     const supabase = getSupabaseAdmin();
 
     const { data: existing, error: fetchError } = await supabase
@@ -63,17 +68,16 @@ export class UsersService {
       if (existing.email !== normalizedEmail) {
         updates.email = normalizedEmail;
       }
-      if (name && existing.name !== name) updates.name = name;
-      if (avatarUrl && existing.avatar_url !== avatarUrl) {
-        updates.avatar_url = avatarUrl;
+      if (safeName && existing.name !== safeName) updates.name = safeName;
+      if (safeAvatarUrl && existing.avatar_url !== safeAvatarUrl) {
+        updates.avatar_url = safeAvatarUrl;
       }
       if (existing.google_id !== resolvedGoogleId) {
         updates.google_id = resolvedGoogleId;
       }
       if (termsAccepted && !existing.terms_accepted) {
         updates.terms_accepted = true;
-        updates.terms_accepted_at =
-          termsAcceptedAt ?? new Date().toISOString();
+        updates.terms_accepted_at = new Date().toISOString();
       }
 
       // Nothing changed: skip the write on repeat logins.
@@ -96,15 +100,13 @@ export class UsersService {
         id: userId,
         google_id: resolvedGoogleId,
         email: normalizedEmail,
-        name: name ?? null,
-        avatar_url: avatarUrl ?? null,
+        name: safeName ?? null,
+        avatar_url: safeAvatarUrl ?? null,
         role: 'customer',
         status: 'active',
         is_deleted: false,
         terms_accepted: termsAccepted ?? false,
-        terms_accepted_at: termsAccepted
-          ? (termsAcceptedAt ?? new Date().toISOString())
-          : null,
+        terms_accepted_at: termsAccepted ? new Date().toISOString() : null,
       })
       .select()
       .single();
@@ -148,19 +150,30 @@ export class UsersService {
    * provider identity, and also mirrors it into `user_metadata.sub` for
    * Google sign-ins. Fall back to the Admin API when the JWT omits it.
    */
-  private async resolveGoogleId(
-    userId: string,
-    provided?: string,
-  ): Promise<string> {
-    const trimmed = provided?.trim();
-    if (trimmed) return trimmed;
+  private sanitizeAvatarUrl(value: unknown): string | undefined {
+    if (typeof value !== 'string' || !value.trim()) return undefined;
+    try {
+      const url = new URL(value.trim());
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return undefined;
+      }
+      return url.toString().slice(0, 2048);
+    } catch {
+      return undefined;
+    }
+  }
 
+  /**
+   * Resolves the stable provider subject from Supabase's Auth admin API
+   * instead of trusting mutable user_metadata (which users can edit).
+   */
+  private async resolveGoogleId(userId: string): Promise<string> {
     const { data, error } = await getSupabaseAdmin().auth.admin.getUserById(
       userId,
     );
 
     if (error || !data?.user) {
-      throw new UnauthorizedException('Could not resolve the Google account.');
+      throw new UnauthorizedException('Could not resolve the account.');
     }
 
     const identity = data.user.identities?.find(
@@ -173,10 +186,7 @@ export class UsersService {
         ? (identity.identity_data as Record<string, unknown>).sub
         : undefined);
 
-    if (typeof identityId !== 'string' || !identityId) {
-      throw new UnauthorizedException('Could not resolve the Google account.');
-    }
-
-    return identityId;
+    // Non-Google accounts still get a stable unique id.
+    return typeof identityId === 'string' && identityId ? identityId : userId;
   }
 }

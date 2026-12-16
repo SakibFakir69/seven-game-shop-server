@@ -1,0 +1,215 @@
+import {
+  Injectable,
+  BadRequestException,
+  NotFoundException,
+  InternalServerErrorException,
+  Logger,
+} from '@nestjs/common';
+
+import { SupabaseService } from '../supabase/supabase.service.js';
+import { uploadPublicImage } from '../supabase/storage.util.js';
+import { PUBLIC_PACKAGE_FIELDS } from '../packages/packages.service.js';
+import { CreateGameDto } from './dto/create-game.dto.js';
+import { UpdateGameDto } from './dto/update-game.dto.js';
+import { GameOrderItemDto } from './dto/reorder-games.dto.js';
+
+@Injectable()
+export class GamesService {
+  private readonly logger = new Logger(GamesService.name);
+
+  constructor(private readonly supabase: SupabaseService) {}
+
+  private fail(action: string, error: unknown): never {
+    const message =
+      typeof error === 'object' && error && 'message' in error
+        ? String((error as { message?: unknown }).message)
+        : String(error);
+    this.logger.error(`${action} failed: ${message}`);
+    throw new InternalServerErrorException('Unable to process game right now');
+  }
+
+  private mapCreate(dto: CreateGameDto) {
+    return {
+      name: dto.name,
+      slug: dto.slug,
+      description: dto.description ?? null,
+      image_url: dto.imageUrl ?? null,
+      ...(dto.isActive !== undefined ? { is_active: dto.isActive } : {}),
+      ...(dto.displayOrder !== undefined ? { display_order: dto.displayOrder } : {}),
+      ...(dto.requiresUid !== undefined ? { requires_uid: dto.requiresUid } : {}),
+      ...(dto.requiresServerId !== undefined
+        ? { requires_server_id: dto.requiresServerId }
+        : {}),
+    };
+  }
+
+  async create(dto: CreateGameDto) {
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .insert(this.mapCreate(dto))
+      .select()
+      .single();
+
+    if (error) {
+      if (error.code === '23505') {
+        throw new BadRequestException('Game slug already exists');
+      }
+      this.fail('Create game', error);
+    }
+
+    return data;
+  }
+
+  async findAll() {
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .select('*')
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: false });
+
+    if (error) this.fail('List games', error);
+    return data;
+  }
+
+  async findActive() {
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .select('*')
+      .eq('is_active', true)
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    if (error) this.fail('List active games', error);
+    return data;
+  }
+
+  async findOne(id: string) {
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (error) this.fail('Fetch game', error);
+    if (!data) throw new NotFoundException('Game not found');
+    return data;
+  }
+
+  async findBySlug(slug: string) {
+    const { data: game, error } = await this.supabase.client
+      .from('games')
+      .select('*')
+      .eq('slug', slug)
+      .eq('is_active', true)
+      .maybeSingle();
+
+    if (error) this.fail('Fetch game', error);
+    if (!game) throw new NotFoundException('Game not found');
+
+    const { data: packages, error: packageError } = await this.supabase.client
+      .from('packages')
+      .select(PUBLIC_PACKAGE_FIELDS)
+      .eq('game_id', game.id)
+      .eq('is_active', true)
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    if (packageError) this.fail('List packages', packageError);
+
+    return { ...game, packages: packages ?? [] };
+  }
+
+  async update(id: string, dto: UpdateGameDto) {
+    const updateData: Record<string, unknown> = {};
+
+    if (dto.name !== undefined) updateData.name = dto.name;
+    if (dto.slug !== undefined) updateData.slug = dto.slug;
+    if (dto.description !== undefined) updateData.description = dto.description;
+    if (dto.imageUrl !== undefined) updateData.image_url = dto.imageUrl;
+    if (dto.isActive !== undefined) updateData.is_active = dto.isActive;
+    if (dto.displayOrder !== undefined) updateData.display_order = dto.displayOrder;
+    if (dto.requiresUid !== undefined) updateData.requires_uid = dto.requiresUid;
+    if (dto.requiresServerId !== undefined) {
+      updateData.requires_server_id = dto.requiresServerId;
+    }
+
+    if (Object.keys(updateData).length === 0) {
+      throw new BadRequestException('No fields provided to update');
+    }
+
+    updateData.updated_at = new Date().toISOString();
+
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .update(updateData)
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      if (error.code === '23505') {
+        throw new BadRequestException('Game slug already exists');
+      }
+      this.fail('Update game', error);
+    }
+    if (!data) throw new NotFoundException('Game not found');
+    return data;
+  }
+
+  async setActive(id: string, isActive: boolean) {
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .update({ is_active: isActive, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+
+    if (error) this.fail('Update game status', error);
+    if (!data) throw new NotFoundException('Game not found');
+    return data;
+  }
+
+  async reorder(items: GameOrderItemDto[]) {
+    for (const item of items) {
+      const { error } = await this.supabase.client
+        .from('games')
+        .update({
+          display_order: item.displayOrder,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', item.id);
+
+      if (error) this.fail('Reorder games', error);
+    }
+    return { updated: items.length };
+  }
+
+  async uploadImage(id: string, file: Express.Multer.File | undefined) {
+    await this.findOne(id);
+    const imageUrl = await uploadPublicImage(file, 'games');
+
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .update({ image_url: imageUrl, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+
+    if (error) this.fail('Update game image', error);
+    if (!data) throw new NotFoundException('Game not found');
+    return data;
+  }
+
+  async remove(id: string) {
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .delete()
+      .eq('id', id)
+      .select('id')
+      .maybeSingle();
+
+    if (error) this.fail('Delete game', error);
+    if (!data) throw new NotFoundException('Game not found');
+    return { message: 'Game deleted successfully' };
+  }
+}

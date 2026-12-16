@@ -1,9 +1,12 @@
 import {
+  Body,
   Controller,
-  Get,
-  Post,
   Delete,
+  Get,
   Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -12,6 +15,16 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { AuthGuard } from '@nestjs/passport';
+import { Transform } from 'class-transformer';
+import {
+  IsBoolean,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 import { RolesGuard } from '../auth/roles.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
@@ -20,7 +33,7 @@ import { BannersService } from './banner.service.js';
 
 const imageUploadOptions = {
   storage: memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (_req: any, file: Express.Multer.File, cb: any) => {
     if (!/^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)) {
       return cb(new BadRequestException('Only jpeg, png, webp or gif allowed'), false);
@@ -29,11 +42,64 @@ const imageUploadOptions = {
   },
 };
 
+const trim = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? value.trim() : value;
+
+class CreateBannerDto {
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(150)
+  title?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(300)
+  subtitle?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(2048)
+  linkUrl?: string;
+}
+
+class UpdateBannerDto {
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(150)
+  title?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(300)
+  subtitle?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(2048)
+  linkUrl?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100000)
+  displayOrder?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+}
+
 @Controller('banners')
 export class BannersController {
   constructor(private readonly bannersService: BannersService) {}
 
-  // Public — homepage top-e dekhabe
+  // Public — homepage storefront
   @Get('active')
   getActive() {
     return this.bannersService.getActiveBanners();
@@ -41,31 +107,51 @@ export class BannersController {
 
   // Admin only
   @UseGuards(AuthGuard('supabase'), RolesGuard)
-  @Roles('admin')
+  @Roles('admin', 'super_admin')
   @Get()
   listAll() {
     return this.bannersService.listAll();
   }
 
   @UseGuards(AuthGuard('supabase'), RolesGuard)
-  @Roles('admin')
+  @Roles('admin', 'super_admin')
   @Post()
   @UseInterceptors(FileInterceptor('image', imageUploadOptions))
-  create(@UploadedFile() file: Express.Multer.File) {
-    return this.bannersService.create(file);
+  create(
+    @UploadedFile() file: Express.Multer.File,
+    @Body() body: CreateBannerDto,
+  ) {
+    return this.bannersService.create(file, body);
   }
 
   @UseGuards(AuthGuard('supabase'), RolesGuard)
-  @Roles('admin')
+  @Roles('admin', 'super_admin')
+  @Patch(':id')
+  update(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() body: UpdateBannerDto,
+  ) {
+    return this.bannersService.update(id, body);
+  }
+
+  @UseGuards(AuthGuard('supabase'), RolesGuard)
+  @Roles('admin', 'super_admin')
+  @Post(':id/activate')
+  activate(@Param('id', new ParseUUIDPipe()) id: string) {
+    return this.bannersService.activate(id);
+  }
+
+  @UseGuards(AuthGuard('supabase'), RolesGuard)
+  @Roles('admin', 'super_admin')
   @Post(':id/deactivate')
-  deactivate(@Param('id') id: string) {
+  deactivate(@Param('id', new ParseUUIDPipe()) id: string) {
     return this.bannersService.deactivate(id);
   }
 
   @UseGuards(AuthGuard('supabase'), RolesGuard)
-  @Roles('admin')
+  @Roles('admin', 'super_admin')
   @Delete(':id')
-  delete(@Param('id') id: string) {
+  delete(@Param('id', new ParseUUIDPipe()) id: string) {
     return this.bannersService.delete(id);
   }
 }

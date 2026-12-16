@@ -1,9 +1,14 @@
+
 import { Module } from '@nestjs/common';
-import { OrdersService } from './orders.service.js';
-import { OrdersController } from './orders.controller.js';
+
+import { OrderService } from './orders.service.js';
+import { OrderController } from './orders.controller.js';
+import { SupabaseModule } from '../supabase/supabase.module.js';
 
 @Module({
-  controllers: [OrdersController],
-  providers: [OrdersService],
+  imports: [SupabaseModule],
+  controllers: [OrderController],
+  providers: [OrderService],
+  exports: [OrderService],
 })
-export class OrdersModule {}
+export class OrderModule {}

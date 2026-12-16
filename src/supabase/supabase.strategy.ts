@@ -1,11 +1,12 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { passportJwtSecret } from 'jwks-rsa';
+import { SupabaseService } from './supabase.service.js';
 
 @Injectable()
 export class SupabaseStrategy extends PassportStrategy(Strategy, 'supabase') {
-  constructor() {
+  constructor(private readonly supabase: SupabaseService) {
     const supabaseUrl = process.env.SUPABASE_URL?.replace(/\/+$/, '');
     const jwksUri =
       process.env.SUPABASE_JWKS_URL ??
@@ -33,6 +34,26 @@ export class SupabaseStrategy extends PassportStrategy(Strategy, 'supabase') {
   }
 
   async validate(payload: any) {
+    if (!payload?.sub || typeof payload.sub !== 'string') {
+      throw new UnauthorizedException();
+    }
+
+    // Fail closed for deactivated/deleted accounts. A missing profile row is
+    // allowed so brand-new users can still complete POST /users/sync.
+    const { data, error } = await this.supabase.client
+      .from('users')
+      .select('is_deleted, status')
+      .eq('id', payload.sub)
+      .maybeSingle();
+
+    if (error) {
+      throw new UnauthorizedException('Account validation failed');
+    }
+
+    if (data && (data.is_deleted || data.status !== 'active')) {
+      throw new UnauthorizedException('This account has been deactivated.');
+    }
+
     return {
       id: payload.sub,
       email: payload.email,
