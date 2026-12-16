@@ -1,5 +1,6 @@
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
+import type { CorsOptions } from '@nestjs/common/interfaces/external/cors-options.interface';
 import { AppModule } from './app.module.js';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 
@@ -73,13 +74,61 @@ async function bootstrap() {
 
   app.enableShutdownHooks();
 
-  const corsOrigin = process.env.CORS_ORIGIN?.trim();
-  app.enableCors({
-    origin: corsOrigin
-      ? corsOrigin.split(',').map((origin) => origin.trim()).filter(Boolean)
-      : '*',
-  });
+  app.enableCors(buildCorsOptions());
 
   await app.listen(process.env.PORT ?? 5000);
 }
+
+function buildCorsOptions(): CorsOptions {
+  const configured = (process.env.CORS_ORIGINS ?? process.env.CORS_ORIGIN ?? '')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  const allowAll = configured.length === 0 || configured.includes('*');
+
+  const allowVercelPreviews = /^(1|true|yes)$/i.test(
+    process.env.CORS_ALLOW_VERCEL_PREVIEWS ?? '',
+  );
+
+  if (allowAll) {
+    console.warn(
+      '[cors] CORS_ORIGINS is not set; allowing every browser origin. ' +
+        'Set CORS_ORIGINS=https://admin.example.com,https://shop.example.com for production.',
+    );
+  }
+
+  return {
+    origin(origin, callback) {
+      // Same-origin, curl, health checks and server-to-server calls send no Origin.
+      if (!origin) return callback(null, true);
+
+      const normalized = origin.replace(/\/+$/, '');
+      const allowed =
+        allowAll ||
+        configured.includes(normalized) ||
+        (allowVercelPreviews && /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalized));
+
+      if (allowed) return callback(null, true);
+      return callback(null, false);
+    },
+    methods: ['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: [
+      'Authorization',
+      'Content-Type',
+      'Accept',
+      'Origin',
+      'X-Requested-With',
+      'apikey',
+      'x-client-info',
+      'x-supabase-api-version',
+    ],
+    exposedHeaders: ['Content-Length', 'Content-Range'],
+    // The console authenticates with a Bearer token, not cookies.
+    credentials: false,
+    maxAge: 86_400,
+    optionsSuccessStatus: 204,
+  };
+}
+
 await bootstrap();
