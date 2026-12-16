@@ -6,7 +6,7 @@ import { ProductsModule } from './products/products.module.js';
 import { OrdersModule } from './orders/orders.module.js';
 import { AdminModule } from './admin/admin.module.js';
 import { ConfigModule } from '@nestjs/config';
-import { BannerModule } from './banner/banner.module.js';
+import { BannersModule } from './banner/banner.module.js';
 
 @Module({
   
@@ -14,7 +14,7 @@ import { BannerModule } from './banner/banner.module.js';
  
   imports: [ UsersModule, AuthModule, ProductsModule, OrdersModule, AdminModule,
     ConfigModule.forRoot({isGlobal:true}),
-    BannerModule
+    BannersModule
   ],
 
 })
