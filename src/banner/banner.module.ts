@@ -13,4 +13,4 @@ import { BannersService } from './banner.service.js';
   providers: [BannersService],
   exports: [BannersService],
 })
-export class BannerModule {}
+export class BannersModule {}

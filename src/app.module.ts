@@ -5,7 +5,7 @@ import { UsersModule } from './users/users.module.js';
 import { AuthModule } from './auth/auth.module.js';
 import { AdminModule } from './admin/admin.module.js';
 import { OrderModule } from './orders/orders.module.js';
-import { BannerModule } from './banner/banner.module.js';
+import { BannersModule } from './banner/banner.module.js';
 import { SupabaseModule } from './supabase/supabase.module.js';
 import { GamesModule } from './games/games.module.js';
 import { PackagesModule } from './packages/packages.module.js';
@@ -31,7 +31,7 @@ import { AdminUsersModule } from './admin-users/admin-users.module.js';
     AuthModule,
     AdminModule,
     OrderModule,
-    BannerModule,
+    BannersModule,
     GamesModule,
     PackagesModule,
     PaymentsModule,
