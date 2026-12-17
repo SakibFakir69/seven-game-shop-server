@@ -9,7 +9,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
+import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { AuthGuard } from '@nestjs/passport';
 
 import { RolesGuard } from '../auth/roles.guard.js';
@@ -21,13 +21,6 @@ export class OrderActionDto {
   @IsString()
   @MaxLength(500)
   reason?: string;
-}
-
-export class DeliverOrderDto {
-  /** Specific available PIN to sell for this order. Omit to use oldest stock. */
-  @IsOptional()
-  @IsUUID()
-  pinId?: string;
 }
 
 export class OrderListQueryDto {
@@ -122,11 +115,8 @@ export class AdminOrderController {
   deliver(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Req() req: any,
-    @Body() body: DeliverOrderDto,
   ) {
-    return this.orders.markDelivered(id, req.user.id, {
-      pinId: body?.pinId,
-    });
+    return this.orders.markDelivered(id, req.user.id);
   }
 
   /** Admin couldn't complete the manual top-up. */

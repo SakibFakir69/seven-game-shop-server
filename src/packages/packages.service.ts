@@ -25,7 +25,7 @@ export interface PackageListFilters {
  * must never leak to customers.
  */
 export const PUBLIC_PACKAGE_FIELDS =
-  'id, game_id, name, description, selling_price, currency, region, package_identifier, is_active, display_order, requires_pin, created_at, updated_at';
+  'id, game_id, name, description, selling_price, currency, region, package_identifier, is_active, display_order, created_at, updated_at';
 
 @Injectable()
 export class PackagesService {
@@ -68,9 +68,6 @@ export class PackagesService {
       package_identifier: dto.packageIdentifier || null,
       ...(dto.isActive !== undefined ? { is_active: dto.isActive } : {}),
       ...(dto.displayOrder !== undefined ? { display_order: dto.displayOrder } : {}),
-      ...(dto.requiresPin !== undefined
-        ? { requires_pin: dto.requiresPin }
-        : {}),
     };
   }
 
@@ -155,9 +152,6 @@ export class PackagesService {
     if (dto.displayOrder !== undefined) {
       updateData.display_order = dto.displayOrder;
     }
-    if (dto.requiresPin !== undefined) {
-      updateData.requires_pin = dto.requiresPin;
-    }
 
     if (Object.keys(updateData).length === 0) {
       throw new BadRequestException('No fields provided to update');
@@ -238,7 +232,7 @@ export class PackagesService {
     if (error) {
       if (error.code === '23503') {
         throw new ConflictException(
-          'This package has PIN inventory or order history and cannot be deleted. Deactivate it instead.',
+          'This package has order history and cannot be deleted. Deactivate it instead.',
         );
       }
       this.fail('Delete package', error);

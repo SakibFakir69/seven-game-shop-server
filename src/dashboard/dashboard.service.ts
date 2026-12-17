@@ -212,19 +212,13 @@ export class DashboardService {
     return round((data ?? []).reduce((sum, row: any) => sum + (Number(row.amount) || 0), 0));
   }
 
-  private async supplierBalance() {
+  private async supplierSpend() {
     const { data, error } = await this.supabase.client
-      .from('pin_batches')
-      .select('quantity, unit_cost, amount_paid')
-      .limit(5000);
-    if (error) this.fail('Fetch supplier balances', error);
-    let total = 0;
-    let paid = 0;
-    for (const row of data ?? []) {
-      total += (Number(row.quantity) || 0) * (Number(row.unit_cost) || 0);
-      paid += Number(row.amount_paid) || 0;
-    }
-    return { total: round(total), paid: round(paid), balance: round(Math.max(total - paid, 0)) };
+      .from('purchases')
+      .select('amount')
+      .limit(10000);
+    if (error) this.fail('Fetch supplier purchases', error);
+    return round((data ?? []).reduce((sum, row: any) => sum + (Number(row.amount) || 0), 0));
   }
 
   private async activeInvestments() {
@@ -275,32 +269,6 @@ export class DashboardService {
       }));
   }
 
-  private async inventorySummary() {
-    const [availableResult, soldResult, pinsResult] = await Promise.all([
-      this.supabase.client
-        .from('pins')
-        .select('id', { count: 'exact', head: true })
-        .eq('status', 'available'),
-      this.supabase.client
-        .from('pins')
-        .select('id', { count: 'exact', head: true })
-        .eq('status', 'sold'),
-      this.supabase.client.from('pins').select('cost').eq('status', 'available').limit(5000),
-    ]);
-    if (pinsResult.error) this.fail('Fetch PIN stock', pinsResult.error);
-    const stockValue = round(
-      (pinsResult.data ?? []).reduce(
-        (sum, row: any) => sum + (Number(row.cost) || 0),
-        0,
-      ),
-    );
-    return {
-      availablePins: availableResult.count ?? 0,
-      soldPins: soldResult.count ?? 0,
-      stockValue,
-    };
-  }
-
   async overview(input: RangeInput = {}) {
     const range = resolveRange(input);
     const fromIso = range.from.toISOString();
@@ -320,9 +288,8 @@ export class DashboardService {
       totalCustomers,
       expenses,
       previousExpenses,
-      supplier,
+      supplierSpend,
       investments,
-      inventory,
     ] = await Promise.all([
       this.fetchOrdersInRange(fromIso, toIso),
       this.fetchOrdersInRange(previousFromIso, previousToIso),
@@ -351,9 +318,8 @@ export class DashboardService {
         .eq('is_deleted', false),
       this.expenseTotal(range.from, range.to),
       this.expenseTotal(range.previousFrom, range.previousTo),
-      this.supplierBalance(),
+      this.supplierSpend(),
       this.activeInvestments(),
-      this.inventorySummary(),
     ]);
 
     if (newCustomers.error) this.fail('Count new customers', newCustomers.error);
@@ -552,9 +518,7 @@ export class DashboardService {
         margin: currentRev.margin,
         expenses,
         netProfit,
-        supplierBalance: supplier.balance,
-        supplierTotal: supplier.total,
-        supplierPaid: supplier.paid,
+        supplierPurchases: supplierSpend,
         investments,
         uncostedOrders: currentRev.uncostedOrders,
       },
@@ -564,7 +528,6 @@ export class DashboardService {
       recentOrders,
       activity,
       topGames,
-      inventory,
     };
   }
 

@@ -15,11 +15,9 @@ import { AuthGuard } from '@nestjs/passport';
 import { Transform } from 'class-transformer';
 import {
   IsIn,
-  IsInt,
   IsNumber,
   IsOptional,
   IsString,
-  IsUUID,
   Matches,
   Max,
   MaxLength,
@@ -35,6 +33,9 @@ const trim = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
 const emptyToNull = ({ value }: { value: unknown }) =>
   value === '' || value === undefined ? null : value;
+// Unlike emptyToNull, leaves undefined alone so PATCH only clears fields that were sent empty.
+const blankToNull = ({ value }: { value: unknown }) =>
+  typeof value === 'string' && value.trim() === '' ? null : value;
 
 const EXPENSE_CATEGORIES = [
   'Ads',
@@ -76,15 +77,6 @@ class PurchaseQueryDto extends PageQueryDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(64)
-  packageId?: string;
-
-  @IsOptional()
-  @IsIn(['all', 'unpaid', 'partial', 'paid'])
-  status?: string;
-
-  @IsOptional()
-  @IsString()
   from?: string;
 
   @IsOptional()
@@ -93,66 +85,65 @@ class PurchaseQueryDto extends PageQueryDto {
 }
 
 class CreatePurchaseDto {
-  @IsOptional()
-  @IsUUID()
-  packageId?: string;
+  @Transform(trim)
+  @IsString()
+  @MinLength(2)
+  @MaxLength(120)
+  supplier!: string;
 
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(1000000000)
+  amount!: number;
+
+  @IsOptional()
+  @Transform(blankToNull)
+  @IsString()
+  @MaxLength(100)
+  reference?: string | null;
+
+  @IsOptional()
+  @Transform(blankToNull)
+  @IsString()
+  @MaxLength(1000)
+  note?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  purchasedAt?: string;
+}
+
+class UpdatePurchaseDto {
   @IsOptional()
   @Transform(trim)
   @IsString()
+  @MinLength(2)
   @MaxLength(120)
   supplier?: string;
 
   @IsOptional()
-  @Transform(trim)
-  @IsString()
-  @MaxLength(100)
-  reference?: string;
-
-  @IsOptional()
-  @Transform(trim)
-  @IsString()
-  @MaxLength(1000)
-  note?: string;
-
-  @IsInt()
-  @Min(1)
-  @Max(500)
-  quantity!: number;
-
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  @Max(100000000)
-  unitCost!: number;
-
-  @IsOptional()
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  @Max(1000000000)
-  amountPaid?: number;
-
-  @IsOptional()
-  @IsString()
-  purchasedAt?: string;
-}
-
-class PurchasePaymentDto {
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0.01)
-  @Max(100000000)
-  amount!: number;
+  @Max(1000000000)
+  amount?: number;
 
   @IsOptional()
-  @Transform(trim)
+  @Transform(blankToNull)
   @IsString()
-  @MaxLength(500)
-  note?: string;
+  @MaxLength(100)
+  reference?: string | null;
 
   @IsOptional()
-  @Transform(trim)
+  @Transform(blankToNull)
   @IsString()
-  @MaxLength(60)
-  paymentMethod?: string;
+  @MaxLength(1000)
+  note?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  purchasedAt?: string;
 }
 
 class ExpenseQueryDto extends PageQueryDto {
@@ -373,8 +364,6 @@ export class FinanceController {
     return this.finance.listPurchases({
       search: query.search,
       supplier: query.supplier,
-      packageId: query.packageId,
-      status: query.status === 'all' ? undefined : query.status,
       from: query.from,
       to: query.to,
       page: query.page === undefined ? undefined : Number(query.page),
@@ -386,25 +375,33 @@ export class FinanceController {
   createPurchase(@Req() req: any, @Body() dto: CreatePurchaseDto) {
     return this.finance.createPurchase(
       {
-        packageId: dto.packageId,
         supplier: dto.supplier,
+        amount: dto.amount,
         reference: dto.reference,
         note: dto.note,
-        quantity: dto.quantity,
-        unitCost: dto.unitCost,
-        amountPaid: dto.amountPaid,
         purchasedAt: dto.purchasedAt,
       },
       req.user.id,
     );
   }
 
-  @Post('purchases/:id/payment')
-  recordPayment(
+  @Patch('purchases/:id')
+  updatePurchase(
     @Param('id', new ParseUUIDPipe()) id: string,
-    @Body() dto: PurchasePaymentDto,
+    @Body() dto: UpdatePurchaseDto,
   ) {
-    return this.finance.recordPurchasePayment(id, dto);
+    return this.finance.updatePurchase(id, {
+      supplier: dto.supplier,
+      amount: dto.amount,
+      reference: dto.reference,
+      note: dto.note,
+      purchasedAt: dto.purchasedAt,
+    });
+  }
+
+  @Delete('purchases/:id')
+  removePurchase(@Param('id', new ParseUUIDPipe()) id: string) {
+    return this.finance.removePurchase(id);
   }
 
   @Get('supplier-balance')

@@ -43,10 +43,6 @@ interface ResolvedOrderProduct {
   costPrice: number | null;
 }
 
-export interface DeliverOrderOptions {
-  pinId?: string;
-}
-
 interface AuditInput {
   orderId: string;
   action: string;
@@ -143,8 +139,7 @@ export class OrderService {
         gameName: game.name,
         packageName: data.name,
         price: Number(data.selling_price),
-        // Estimated cost from the package; replaced with the real PIN cost at
-        // delivery when a PIN is allocated.
+        // Supplier cost comes from the package.
         costPrice: data.price === null ? null : Number(data.price),
       };
     }
@@ -294,12 +289,11 @@ export class OrderService {
 
   /** Customer polls this for their own order status */
   async getCustomerOrder(id: string, userId: string) {
-    // Explicit columns: cost/profit and internal PIN identifiers must never
-    // reach the customer. The delivered PIN code itself is theirs to see.
+    // Explicit columns: cost/profit and internal fields must never reach the customer.
     const { data, error } = await this.supabase.client
       .from('orders')
       .select(
-        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, pin_amount, notes, created_at, updated_at, completed_at',
+        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at',
       )
       .eq('id', id)
       .eq('user_id', userId)
@@ -332,39 +326,29 @@ export class OrderService {
   async getAdminOrder(id: string) {
     const order = await this.getOne(id);
 
-    const [userResult, gameResult, packageResult, pinResult] =
-      await Promise.all([
-        this.supabase.client
-          .from('users')
-          .select('id, email, name, status, is_deleted, created_at')
-          .eq('id', order.user_id)
-          .maybeSingle(),
-        order.game_id
-          ? this.supabase.client
-              .from('games')
-              .select('id, name, slug, image_url')
-              .eq('id', order.game_id)
-              .maybeSingle()
-          : Promise.resolve({ data: null, error: null } as any),
-        order.package_id
-          ? this.supabase.client
-              .from('packages')
-              .select(
-                'id, name, price, selling_price, requires_pin, region, package_identifier',
-              )
-              .eq('id', order.package_id)
-              .maybeSingle()
-          : Promise.resolve({ data: null, error: null } as any),
-        order.pin_id
-          ? this.supabase.client
-              .from('pins')
-              .select(
-                'id, amount, cost, status, sold_at, batch_id, pin_batches(id, amount, unit_cost, purchased_at)',
-              )
-              .eq('id', order.pin_id)
-              .maybeSingle()
-          : Promise.resolve({ data: null, error: null } as any),
-      ]);
+    const [userResult, gameResult, packageResult] = await Promise.all([
+      this.supabase.client
+        .from('users')
+        .select('id, email, name, status, is_deleted, created_at')
+        .eq('id', order.user_id)
+        .maybeSingle(),
+      order.game_id
+        ? this.supabase.client
+            .from('games')
+            .select('id, name, slug, image_url')
+            .eq('id', order.game_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null } as any),
+      order.package_id
+        ? this.supabase.client
+            .from('packages')
+            .select(
+              'id, name, price, selling_price, region, package_identifier',
+            )
+            .eq('id', order.package_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null } as any),
+    ]);
 
     if (userResult.error) this.fail('Fetch order customer', userResult.error);
 
@@ -379,7 +363,6 @@ export class OrderService {
       customer: userResult.data ?? null,
       game: gameResult.data ?? null,
       package: packageResult.data ?? null,
-      pin: pinResult.data ?? null,
       profit: cost === null ? null : Math.round((amount - cost) * 100) / 100,
       margin:
         cost === null || amount <= 0
@@ -582,118 +565,9 @@ export class OrderService {
     return data;
   }
 
-  private async packageRequiresPin(packageId: string): Promise<boolean> {
-    const { data, error } = await this.supabase.client
-      .from('packages')
-      .select('requires_pin')
-      .eq('id', packageId)
-      .maybeSingle();
-
-    if (error) this.fail('Fetch package requirements', error);
-    return Boolean(data?.requires_pin);
-  }
-
-  private failPinClaim(error: { message?: string } | null): never {
-    const message = error?.message ?? '';
-
-    if (message.includes('NO_PIN_AVAILABLE')) {
-      throw new ConflictException(
-        'No PIN in stock. Add a PIN first.',
-      );
-    }
-    if (message.includes('PIN_NOT_AVAILABLE')) {
-      throw new ConflictException('The selected PIN is not available');
-    }
-    if (message.includes('ORDER_NOT_CONFIRMED')) {
-      throw new ConflictException('Payment must be confirmed first');
-    }
-    if (message.includes('ORDER_HAS_NO_PACKAGE')) {
-      throw new BadRequestException(
-        'This order has no package, so a PIN cannot be allocated',
-      );
-    }
-    if (message.includes('ORDER_NOT_FOUND')) {
-      throw new NotFoundException('Order not found');
-    }
-
-    this.fail('Deliver order', error);
-  }
-
-  /**
-   * Admin has manually topped up the player's account (or sold a PIN).
-   *
-   * If the package requires a PIN, or the admin supplies one, a PIN is
-   * atomically claimed: the PIN is marked sold, the batch stock is reduced,
-   * the order is delivered, and the real PIN cost is snapshotted for profit.
-   * Without a supplied PIN the oldest available PIN is used (FIFO).
-   * If no PIN is supplied for a package that does not require one, this is the
-   * normal manual top-up delivery.
-   */
-  async markDelivered(
-    id: string,
-    adminId: string,
-    options: DeliverOrderOptions = {},
-  ) {
-    const pinId = options.pinId?.trim() || null;
-
-    const order = await this.getOne(id);
-
-    if (order.status !== 'confirmed') {
-      throw new ConflictException('Payment must be confirmed first');
-    }
-
-    const requiresPin = order.package_id
-      ? await this.packageRequiresPin(order.package_id)
-      : false;
-
-    if (pinId || requiresPin) {
-      if (!order.package_id) {
-        throw new BadRequestException(
-          'This order has no package, so a PIN cannot be allocated',
-        );
-      }
-
-      const { data, error } = await this.supabase.client.rpc(
-        'claim_pin_for_order',
-        {
-          p_order_id: id,
-          p_pin_id: pinId,
-          p_pin_code: null,
-        },
-      );
-
-      if (error) this.failPinClaim(error);
-
-      const claimed = data as {
-        pinId: string;
-        pinAmount: number | string | null;
-        cost: number | string;
-        batchId: string;
-      };
-
-      await this.audit({
-        orderId: id,
-        action: 'order_delivered',
-        actorId: adminId,
-        actorRole: 'admin',
-        fromStatus: 'confirmed',
-        toStatus: 'delivered',
-        metadata: {
-          pinId: claimed?.pinId ?? null,
-          pinAmount:
-            claimed?.pinAmount === null || claimed?.pinAmount === undefined
-              ? null
-              : Number(claimed.pinAmount),
-          batchId: claimed?.batchId ?? null,
-          cost:
-            claimed?.cost === null || claimed?.cost === undefined
-              ? null
-              : Number(claimed.cost),
-        },
-      });
-
-      return this.getOne(id);
-    }
+  /** Admin has manually topped up the player's account -> mark delivered. */
+  async markDelivered(id: string, adminId: string) {
+    await this.getOne(id);
 
     const now = new Date().toISOString();
     const { data, error } = await this.supabase.client

@@ -73,9 +73,4 @@ export class CreatePackageDto {
   @IsInt()
   @Min(0)
   displayOrder?: number;
-
-  /** When true, delivery requires claiming a PIN from admin PIN inventory. */
-  @IsOptional()
-  @IsBoolean()
-  requiresPin?: boolean;
 }

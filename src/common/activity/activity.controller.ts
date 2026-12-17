@@ -18,7 +18,7 @@ class ActivityQueryDto {
   action?: string;
 
   @IsOptional()
-  @IsIn(['orders', 'games', 'packages', 'payments', 'customers', 'support', 'coupons', 'notifications', 'banners', 'settings', 'users', 'finance', 'pins', 'reports'])
+  @IsIn(['orders', 'games', 'packages', 'payments', 'customers', 'support', 'coupons', 'notifications', 'banners', 'settings', 'users', 'finance', 'reports'])
   entityType?: string;
 
   @IsOptional()
