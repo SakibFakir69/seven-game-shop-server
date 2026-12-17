@@ -215,10 +215,10 @@ export class DashboardService {
   private async supplierSpend() {
     const { data, error } = await this.supabase.client
       .from('purchases')
-      .select('amount')
+      .select('cost')
       .limit(10000);
     if (error) this.fail('Fetch supplier purchases', error);
-    return round((data ?? []).reduce((sum, row: any) => sum + (Number(row.amount) || 0), 0));
+    return round((data ?? []).reduce((sum, row: any) => sum + (Number(row.cost) || 0), 0));
   }
 
   private async activeInvestments() {

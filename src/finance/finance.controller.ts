@@ -96,6 +96,11 @@ class CreatePurchaseDto {
   @Max(1000000000)
   amount!: number;
 
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(1000000000)
+  cost!: number;
+
   @IsOptional()
   @Transform(blankToNull)
   @IsString()
@@ -127,6 +132,12 @@ class UpdatePurchaseDto {
   @Min(0.01)
   @Max(1000000000)
   amount?: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(1000000000)
+  cost?: number;
 
   @IsOptional()
   @Transform(blankToNull)
@@ -377,6 +388,7 @@ export class FinanceController {
       {
         supplier: dto.supplier,
         amount: dto.amount,
+        cost: dto.cost,
         reference: dto.reference,
         note: dto.note,
         purchasedAt: dto.purchasedAt,
@@ -393,6 +405,7 @@ export class FinanceController {
     return this.finance.updatePurchase(id, {
       supplier: dto.supplier,
       amount: dto.amount,
+      cost: dto.cost,
       reference: dto.reference,
       note: dto.note,
       purchasedAt: dto.purchasedAt,

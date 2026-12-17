@@ -43,6 +43,7 @@ function parseDateRange(from?: string, to?: string, fallbackDays = 30) {
 export interface PurchaseInput {
   supplier?: string;
   amount?: number;
+  cost?: number;
   reference?: string | null;
   note?: string | null;
   purchasedAt?: string;
@@ -86,6 +87,7 @@ export class FinanceService {
       ...row,
       supplier: String(row.supplier ?? ''),
       amount: round(Number(row.amount) || 0),
+      cost: round(Number(row.cost) || 0),
     };
   }
 
@@ -136,7 +138,7 @@ export class FinanceService {
       query,
       this.supabase.client
         .from('purchases')
-        .select('supplier, amount, purchased_at')
+        .select('supplier, cost, purchased_at')
         .limit(10000),
     ]);
     if (listResult.error) this.fail('load purchases', listResult.error);
@@ -150,7 +152,7 @@ export class FinanceService {
         .filter(Boolean),
     );
     const sum = (rows: any[]) =>
-      round(rows.reduce((total, row: any) => total + (Number(row.amount) || 0), 0));
+      round(rows.reduce((total, row: any) => total + (Number(row.cost) || 0), 0));
 
     return {
       data: (listResult.data ?? []).map((row: any) => this.shapePurchase(row)),
@@ -178,6 +180,10 @@ export class FinanceService {
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new BadRequestException('Amount must be greater than 0');
     }
+    const cost = round(Number(dto.cost));
+    if (!Number.isFinite(cost) || cost <= 0) {
+      throw new BadRequestException('Cost must be greater than 0');
+    }
 
     let purchasedAt = new Date().toISOString();
     if (dto.purchasedAt) {
@@ -191,6 +197,7 @@ export class FinanceService {
       .insert({
         supplier,
         amount,
+        cost,
         reference: dto.reference?.trim() || null,
         note: dto.note?.trim() || null,
         purchased_at: purchasedAt,
@@ -215,6 +222,13 @@ export class FinanceService {
         throw new BadRequestException('Amount must be greater than 0');
       }
       updates.amount = amount;
+    }
+    if (dto.cost !== undefined) {
+      const cost = round(Number(dto.cost));
+      if (!Number.isFinite(cost) || cost <= 0) {
+        throw new BadRequestException('Cost must be greater than 0');
+      }
+      updates.cost = cost;
     }
     if (dto.reference !== undefined) updates.reference = dto.reference?.trim() || null;
     if (dto.note !== undefined) updates.note = dto.note?.trim() || null;
@@ -254,7 +268,7 @@ export class FinanceService {
   async supplierBalance() {
     const { data, error } = await this.supabase.client
       .from('purchases')
-      .select('supplier, amount, purchased_at')
+      .select('supplier, cost, purchased_at')
       .order('purchased_at', { ascending: false })
       .limit(10000);
     if (error) this.fail('load supplier spending', error);
@@ -269,16 +283,16 @@ export class FinanceService {
     for (const row of data ?? []) {
       const name = String(row.supplier ?? '').trim() || 'Unassigned supplier';
       const key = name.toLowerCase();
-      const amount = Number(row.amount) || 0;
+      const cost = Number(row.cost) || 0;
       const entry =
         bySupplier.get(key) ?? { supplier: name, purchases: 0, totalAmount: 0, lastPurchaseAt: null };
       entry.purchases += 1;
-      entry.totalAmount += amount;
+      entry.totalAmount += cost;
       if (!entry.lastPurchaseAt || String(row.purchased_at) > entry.lastPurchaseAt) {
         entry.lastPurchaseAt = row.purchased_at;
       }
       bySupplier.set(key, entry);
-      if (String(row.purchased_at).startsWith(monthPrefix)) thisMonth += amount;
+      if (String(row.purchased_at).startsWith(monthPrefix)) thisMonth += cost;
     }
 
     const rows = [...bySupplier.values()]
