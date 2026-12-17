@@ -9,7 +9,6 @@ export interface SettingsInput {
   currency?: string;
   timezone?: string;
   orderPrefix?: string;
-  lowStockThreshold?: number;
   maintenanceMode?: boolean;
   maintenanceMessage?: string | null;
   emailNotifications?: boolean;
@@ -25,7 +24,6 @@ const DEFAULTS = {
   currency: 'BDT',
   timezone: 'Asia/Dhaka',
   order_prefix: 'SGS',
-  low_stock_threshold: 5,
   maintenance_mode: false,
   maintenance_message: null as string | null,
   email_notifications: true,
@@ -58,7 +56,6 @@ export class SettingsService {
     if (dto.currency !== undefined) updates.currency = dto.currency.trim().toUpperCase();
     if (dto.timezone !== undefined) updates.timezone = dto.timezone.trim();
     if (dto.orderPrefix !== undefined) updates.order_prefix = dto.orderPrefix.trim().toUpperCase();
-    if (dto.lowStockThreshold !== undefined) updates.low_stock_threshold = dto.lowStockThreshold;
     if (dto.maintenanceMode !== undefined) updates.maintenance_mode = dto.maintenanceMode;
     if (dto.maintenanceMessage !== undefined) {
       updates.maintenance_message = dto.maintenanceMessage?.trim() || null;

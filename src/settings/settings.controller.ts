@@ -11,13 +11,10 @@ import { Transform } from 'class-transformer';
 import {
   IsBoolean,
   IsEmail,
-  IsInt,
   IsOptional,
   IsString,
   Matches,
-  Max,
   MaxLength,
-  Min,
   MinLength,
 } from 'class-validator';
 
@@ -68,12 +65,6 @@ class UpdateSettingsDto {
   @IsString()
   @Matches(/^[A-Za-z0-9]{2,10}$/)
   orderPrefix?: string;
-
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  @Max(100000)
-  lowStockThreshold?: number;
 
   @IsOptional()
   @IsBoolean()
