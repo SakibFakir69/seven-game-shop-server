@@ -1,4 +1,5 @@
 import {
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
@@ -48,6 +49,17 @@ export class CreateOrderDto {
   @IsString()
   @MaxLength(100)
   verifiedUsername?: string;
+
+  /**
+   * Units of the selected package the customer is buying (1-50).
+   * `amount` and `cost_price` are stored as totals (unit × quantity) so every
+   * downstream profit/revenue report stays correct without changes.
+   */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  quantity?: number;
 
   @IsOptional()
   @IsString()

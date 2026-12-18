@@ -17,6 +17,7 @@ import { NotificationsModule } from './notifications/notifications.module.js';
 import { OrdersModule } from './orders/orders.module.js';
 import { PackagesModule } from './packages/packages.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
+import { PlayersModule } from './players/players.module.js';
 import { ReportsModule } from './reports/reports.module.js';
 import { SettingsModule } from './settings/settings.module.js';
 import { SupabaseModule } from './supabase/supabase.module.js';
@@ -40,6 +41,7 @@ import { SupportModule } from './support/support.module.js';
     // Store modules
     GamesModule,
     PackagesModule,
+    PlayersModule,
     CouponsModule,
     CustomersModule,
 

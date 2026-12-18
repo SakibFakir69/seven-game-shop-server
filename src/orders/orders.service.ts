@@ -171,6 +171,12 @@ export class OrderService {
   /** Step 1: customer confirms what they're buying -> pending order + payment instructions */
   async createPending(dto: CreateOrderDto, userId: string) {
     const product = await this.resolveOrderProduct(dto);
+    // Defensive clamp: class-validator already enforces 1-50, but this keeps
+    // the stored totals sane if the service is ever called directly.
+    const quantity = Math.min(Math.max(Math.trunc(dto.quantity ?? 1), 1), 50);
+    const totalAmount = product.price * quantity;
+    const totalCost =
+      product.costPrice === null ? null : product.costPrice * quantity;
     const orderNumber = `SGS-${Date.now()}-${randomBytes(4).toString('hex')}`;
 
     const { data, error } = await this.supabase.client
@@ -181,9 +187,9 @@ export class OrderService {
         status: 'pending',
         product_name: `${product.gameName} - ${product.packageName}`,
         player_id: dto.playerId?.trim() ?? null,
-        quantity: 1,
-        amount: product.price,
-        cost_price: product.costPrice,
+        quantity,
+        amount: totalAmount,
+        cost_price: totalCost,
         currency: 'BDT',
         // NOT NULL in schema; replaced when the customer submits payment.
         sender_number: '',
@@ -193,6 +199,7 @@ export class OrderService {
           gameId: product.gameId,
           gameName: product.gameName,
           packageName: product.packageName,
+          quantity,
           region: dto.region ?? null,
           serverId: dto.serverId ?? null,
           verifiedUsername: dto.verifiedUsername ?? null,
@@ -213,7 +220,8 @@ export class OrderService {
         orderNumber: data.order_number,
         packageId: product.packageId,
         gameId: product.gameId,
-        amount: product.price,
+        quantity,
+        amount: totalAmount,
       },
     });
 

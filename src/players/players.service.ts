@@ -1,0 +1,111 @@
+import {
+  BadRequestException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { SupabaseService } from '../supabase/supabase.service.js';
+import type { VerifyPlayerDto } from './dto/verify-player.dto.js';
+
+/**
+ * Player-ID rules per game slug. Verification always runs on the server so the
+ * checkout can never skip it. When a supplier lookup is configured (see
+ * RECHARGEGAME_API_KEY), swap the format check in `verify()` for a live
+ * nickname lookup — the response shape stays the same.
+ */
+type UidRule = { pattern: RegExp; hint: string };
+
+const UID_RULES: Record<string, UidRule> = {
+  mlbb: { pattern: /^\d{6,12}$/, hint: '6-12 digits' },
+  'mobile-legends': { pattern: /^\d{6,12}$/, hint: '6-12 digits' },
+  'free-fire': { pattern: /^\d{6,15}$/, hint: '6-15 digits' },
+  freefire: { pattern: /^\d{6,15}$/, hint: '6-15 digits' },
+  ff: { pattern: /^\d{6,15}$/, hint: '6-15 digits' },
+  'pubg-mobile': { pattern: /^\d{6,12}$/, hint: '6-12 digits' },
+};
+
+const DEFAULT_UID_RULE: UidRule = {
+  pattern: /^[A-Za-z0-9_-]{4,24}$/,
+  hint: '4-24 letters or numbers',
+};
+
+@Injectable()
+export class PlayersService {
+  private readonly logger = new Logger(PlayersService.name);
+
+  constructor(private readonly supabase: SupabaseService) {}
+
+  private fail(action: string, error: unknown): never {
+    const message =
+      typeof error === 'object' && error && 'message' in error
+        ? String((error as { message?: unknown }).message)
+        : String(error);
+    this.logger.error(`${action} failed: ${message}`);
+    throw new InternalServerErrorException(
+      'Unable to verify the player right now',
+    );
+  }
+
+  /**
+   * Step 2 of checkout: confirm the typed UID belongs to an active game before
+   * an order is created. Returns the canonical game name the UI displays back
+   * to the customer.
+   */
+  async verify(dto: VerifyPlayerDto, userId: string) {
+    const gameId = dto.gameId?.trim();
+    const slug = dto.slug?.trim().toLowerCase();
+
+    if (!gameId && !slug) {
+      throw new BadRequestException('gameId or slug is required');
+    }
+
+    let query = this.supabase.client
+      .from('games')
+      .select('id, name, slug, is_active, requires_uid, requires_server_id');
+    query = gameId ? query.eq('id', gameId) : query.eq('slug', slug!);
+
+    const { data: game, error } = await query.maybeSingle();
+    if (error) this.fail('Fetch game for verification', error);
+    if (!game) throw new NotFoundException('Game not found');
+    if (game.is_active === false) {
+      throw new BadRequestException('Game is not available');
+    }
+
+    const playerId = dto.playerId?.trim() ?? '';
+    const serverId = dto.serverId?.trim() ?? '';
+
+    if (game.requires_uid) {
+      if (!playerId) {
+        throw new BadRequestException('Player UID is required for this game');
+      }
+      const rule = UID_RULES[game.slug] ?? DEFAULT_UID_RULE;
+      if (!rule.pattern.test(playerId)) {
+        throw new BadRequestException(
+          `UID does not look right for ${game.name} — expected ${rule.hint}`,
+        );
+      }
+    }
+
+    if (game.requires_server_id && !serverId) {
+      throw new BadRequestException('Server ID is required for this game');
+    }
+
+    this.logger.log(`Player verified for ${game.slug} (customer ${userId})`);
+
+    return {
+      verified: true,
+      verifiedAt: new Date().toISOString(),
+      game: {
+        id: game.id,
+        name: game.name,
+        slug: game.slug,
+        requires_uid: game.requires_uid,
+        requires_server_id: game.requires_server_id,
+      },
+      playerId: playerId || null,
+      serverId: serverId || null,
+    };
+  }
+}

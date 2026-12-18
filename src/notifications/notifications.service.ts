@@ -18,6 +18,17 @@ export interface NotificationInput {
   scheduledAt?: string | null;
 }
 
+/**
+ * Notifications a signed-in customer may see: already sent, in-app only, and
+ * addressed to everyone or specifically to customers. Drafts, scheduled,
+ * archived, e-mail/push-only and admin-only broadcasts stay out.
+ */
+const CUSTOMER_VISIBILITY = {
+  status: 'sent',
+  channel: 'in_app',
+  audiences: ['all', 'customers'],
+} as const;
+
 @Injectable()
 export class NotificationsService {
   constructor(private readonly supabase: SupabaseService) {}
@@ -178,5 +189,119 @@ export class NotificationsService {
     if (error) this.fail('delete', error);
     if (!data) throw new NotFoundException('Notification not found');
     return { deleted: true, id };
+  }
+
+  /**
+   * Broadcasts a customer may actually see: already sent, in-app only, and
+   * addressed to everyone or specifically to customers. Drafts, scheduled,
+   * archived, e-mail/push-only and admin-only broadcasts stay out.
+   */
+  private customerQuery(columns: string) {
+    return this.supabase.client
+      .from('notifications')
+      .select(columns)
+      .eq('status', 'sent')
+      .eq('channel', 'in_app')
+      .in('audience', CUSTOMER_VISIBILITY.audiences);
+  }
+
+  private async readIds(userId: string): Promise<Set<string>> {
+    const { data, error } = await this.supabase.client
+      .from('notification_reads')
+      .select('notification_id')
+      .eq('user_id', userId);
+    if (error) this.fail('load read receipts', error);
+    return new Set((data ?? []).map((row: { notification_id: string }) => row.notification_id));
+  }
+
+  /** Paginated in-app inbox for the signed-in customer, with read flags. */
+  async listForCustomer(userId: string, page = 1, limit = 20) {
+    const safeLimit = Math.min(Math.max(Math.trunc(limit) || 1, 1), 100);
+    const safePage = Math.max(Math.trunc(page) || 1, 1);
+
+    const [listResult, countResult] = await Promise.all([
+      this.customerQuery('*')
+        .order('sent_at', { ascending: false, nullsFirst: false })
+        .order('created_at', { ascending: false })
+        .range((safePage - 1) * safeLimit, safePage * safeLimit - 1),
+      this.supabase.client
+        .from('notifications')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'sent')
+        .eq('channel', 'in_app')
+        .in('audience', CUSTOMER_VISIBILITY.audiences),
+    ]);
+    if (listResult.error) this.fail('list', listResult.error);
+    if (countResult.error) this.fail('count', countResult.error);
+
+    const read = await this.readIds(userId);
+    const data = (listResult.data ?? []).map((row: any) => ({
+      ...row,
+      is_read: read.has(row.id),
+    }));
+
+    const total = countResult.count ?? 0;
+    return {
+      data,
+      pagination: {
+        page: safePage,
+        limit: safeLimit,
+        total,
+        totalPages: total ? Math.ceil(total / safeLimit) : 0,
+      },
+      unread_count: await this.unreadCountFor(userId),
+    };
+  }
+
+  /** How many visible broadcasts this user has not opened yet. */
+  async unreadCountFor(userId: string) {
+    const [visible, read] = await Promise.all([
+      this.customerQuery('*'),
+      this.readIds(userId),
+    ]);
+    if (visible.error) this.fail('count unread', visible.error);
+    return (visible.data ?? []).filter((row: any) => !read.has(row.id)).length;
+  }
+
+  /** Mark one broadcast as read for this user (idempotent). */
+  async markRead(userId: string, notificationId: string) {
+    const { data: exists, error: lookupError } = await this.supabase.client
+      .from('notifications')
+      .select('id')
+      .eq('id', notificationId)
+      .eq('status', 'sent')
+      .eq('channel', 'in_app')
+      .in('audience', CUSTOMER_VISIBILITY.audiences)
+      .maybeSingle();
+    if (lookupError) this.fail('load notification', lookupError);
+    if (!exists) throw new NotFoundException('Notification not found');
+
+    const { error } = await this.supabase.client.from('notification_reads').upsert(
+      { user_id: userId, notification_id: notificationId, read_at: new Date().toISOString() },
+      { onConflict: 'user_id,notification_id', ignoreDuplicates: true },
+    );
+    if (error) this.fail('mark read', error);
+    return { ok: true, id: notificationId, unread_count: await this.unreadCountFor(userId) };
+  }
+
+  /** Mark every visible broadcast as read for this user. */
+  async markAllRead(userId: string) {
+    const visible = await this.customerQuery('*');
+    if (visible.error) this.fail('load notifications', visible.error);
+    const ids = (visible.data ?? []).map((row: any) => row.id as string);
+    if (ids.length === 0) return { ok: true, marked: 0, unread_count: 0 };
+
+    const now = new Date().toISOString();
+    const rows = ids.map((notification_id) => ({
+      user_id: userId,
+      notification_id,
+      read_at: now,
+    }));
+    const { error } = await this.supabase.client.from('notification_reads').upsert(rows, {
+      onConflict: 'user_id,notification_id',
+      ignoreDuplicates: true,
+    });
+    if (error) this.fail('mark all read', error);
+    return { ok: true, marked: ids.length, unread_count: 0 };
   }
 }
