@@ -34,6 +34,37 @@ export interface OrderListFilters {
   paymentMethod?: string;
 }
 
+/** Customer-facing order row — explicit columns only (no cost/profit). */
+export interface CustomerOrder {
+  id: string;
+  order_number: string;
+  status: string;
+  product_name: string;
+  player_id: string | null;
+  quantity: number;
+  amount: number;
+  currency: string;
+  payment_method: string | null;
+  payment_id: string | null;
+  sender_number: string | null;
+  game_id: string | null;
+  package_id: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string | null;
+  completed_at: string | null;
+}
+
+export interface PaginatedOrders {
+  data: CustomerOrder[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
 interface ResolvedOrderProduct {
   gameId: string | null;
   packageId: string | null;
@@ -311,6 +342,67 @@ export class OrderService {
     if (!data) throw new NotFoundException('Order not found');
 
     return data;
+  }
+
+  /**
+   * Customer's own order history: every status (pending through rejected),
+   * newest first, searchable and paginated. Same explicit column list as
+   * getCustomerOrder — cost/profit never leave the admin side.
+   */
+  async listMine(
+    userId: string,
+    filters: OrderListFilters = {},
+  ): Promise<PaginatedOrders> {
+    const normalizedStatus = (filters.status || 'all').toLowerCase();
+    if (
+      normalizedStatus !== 'all' &&
+      !ORDER_STATUSES.includes(normalizedStatus as OrderStatus)
+    ) {
+      throw new BadRequestException('Invalid order status filter');
+    }
+
+    const safeLimit = Number.isFinite(filters.limit)
+      ? Math.min(Math.max(Math.trunc(filters.limit!), 1), 100)
+      : 12;
+    const safePage = Number.isFinite(filters.page)
+      ? Math.max(Math.trunc(filters.page!), 1)
+      : 1;
+
+    let query = this.supabase.client
+      .from('orders')
+      .select(
+        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at',
+        { count: 'exact' },
+      )
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .range((safePage - 1) * safeLimit, safePage * safeLimit - 1);
+
+    if (normalizedStatus !== 'all') query = query.eq('status', normalizedStatus);
+
+    const search = filters.search?.trim().replace(/[^A-Za-z0-9._-]/g, '');
+    if (search) {
+      const terms = [
+        `order_number.ilike.%${search}%`,
+        `player_id.ilike.%${search}%`,
+        `payment_id.ilike.%${search}%`,
+      ];
+      if (/^[0-9a-f-]{36}$/i.test(search)) terms.push(`id.eq.${search}`);
+      query = query.or(terms.join(','));
+    }
+
+    const { data, error, count } = await query;
+    if (error) this.fail('List customer orders', error);
+
+    return {
+      data: data ?? [],
+      pagination: {
+        page: safePage,
+        limit: safeLimit,
+        total: count ?? 0,
+        totalPages: count ? Math.ceil(count / safeLimit) : 0,
+      },
+    };
   }
 
   async getCustomerOrderHistory(id: string, userId: string) {
