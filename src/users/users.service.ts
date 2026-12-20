@@ -1,15 +1,46 @@
 import {
   Injectable,
   InternalServerErrorException,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { UserProfile } from './types/profile.type.js';
 import { UpdateProfileDto } from './dto/update-profile.dto.js';
+import { UpdateSettingsDto } from './dto/update-settings.dto.js';
 import { getSupabaseAdmin } from '../supabase/supabase-admin.util.js';
+
+/** Persisted customer preferences (`user_settings.preferences`). */
+export interface UserSettingsPreferences {
+  notify: {
+    orderUpdates: boolean;
+    promotions: boolean;
+    announcements: boolean;
+  };
+}
+
+const DEFAULT_SETTINGS: UserSettingsPreferences = {
+  notify: { orderUpdates: true, promotions: true, announcements: true },
+};
+
+/** Game row shape returned by the My Games endpoints. */
+export interface UserGameRow {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  image_url: string | null;
+  is_active: boolean;
+  display_order: number;
+  requires_uid: boolean;
+  requires_server_id: boolean;
+  source: 'saved' | 'orders';
+  saved_at: string | null;
+}
 
 @Injectable()
 export class UsersService {
+  private readonly logger = new Logger(UsersService.name);
   private readonly table = 'users';
 
   async getProfile(userId: string): Promise<UserProfile> {
@@ -143,6 +174,207 @@ export class UsersService {
     if (error) throw new InternalServerErrorException(error.message);
     if (!data) throw new NotFoundException('User not found');
     return data.role;
+  }
+
+  // ---------------------------------------------------------------------------
+  // My Games — the customer's saved game shelf
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Games the customer plays: explicitly saved rows (`user_games`) merged
+   * with every game they have ordered from (read-only history), so the shelf
+   * is useful even before they save anything.
+   */
+  async listGames(userId: string): Promise<{ data: UserGameRow[] }> {
+    const supabase = getSupabaseAdmin();
+
+    const [savedResult, ordersResult] = await Promise.all([
+      supabase
+        .from('user_games')
+        .select('game_id, created_at')
+        .eq('user_id', userId),
+      supabase
+        .from('orders')
+        .select('game_id')
+        .eq('user_id', userId)
+        .not('game_id', 'is', null),
+    ]);
+
+    // Degrade per-source: either table can be unavailable (user_games is a
+    // new migration) — the other source still fills the shelf.
+    if (savedResult.error) {
+      this.logger.warn(`List user_games failed: ${savedResult.error.message}`);
+    }
+    if (ordersResult.error) {
+      this.logger.warn(`List order games failed: ${ordersResult.error.message}`);
+    }
+
+    const savedAt = new Map<string, string>();
+    for (const row of savedResult.data ?? []) {
+      savedAt.set(row.game_id, row.created_at);
+    }
+    const orderedIds = new Set(
+      (ordersResult.data ?? []).map((row) => row.game_id as string),
+    );
+
+    const allIds = [...new Set([...savedAt.keys(), ...orderedIds])];
+    if (allIds.length === 0) return { data: [] };
+
+    const { data: games, error } = await supabase
+      .from('games')
+      .select(
+        'id, name, slug, description, image_url, is_active, display_order, requires_uid, requires_server_id',
+      )
+      .in('id', allIds)
+      .eq('is_active', true);
+    if (error) {
+      throw new InternalServerErrorException('Unable to load your games');
+    }
+
+    const rows: UserGameRow[] = (games ?? []).map((game) => ({
+      ...game,
+      source: savedAt.has(game.id) ? ('saved' as const) : ('orders' as const),
+      saved_at: savedAt.get(game.id) ?? null,
+    }));
+
+    // Saved games first (newest first), then games inferred from orders.
+    rows.sort((a, b) => {
+      if (a.source !== b.source) return a.source === 'saved' ? -1 : 1;
+      if (a.source === 'saved') {
+        return (b.saved_at ?? '').localeCompare(a.saved_at ?? '');
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+    return { data: rows };
+  }
+
+  async addGame(userId: string, gameId: string) {
+    const supabase = getSupabaseAdmin();
+
+    const { data: game, error: gameError } = await supabase
+      .from('games')
+      .select('id, is_active')
+      .eq('id', gameId)
+      .maybeSingle();
+    if (gameError) {
+      throw new InternalServerErrorException('Unable to save your game');
+    }
+    if (!game || !game.is_active) throw new NotFoundException('Game not found');
+
+    const { error } = await supabase.from('user_games').upsert(
+      { user_id: userId, game_id: gameId },
+      { onConflict: 'user_id,game_id', ignoreDuplicates: true },
+    );
+    if (error) {
+      this.logger.error(`Add user game failed: ${error.message}`);
+      throw new InternalServerErrorException('Unable to save your game right now');
+    }
+
+    return { ok: true, gameId };
+  }
+
+  async removeGame(userId: string, gameId: string) {
+    const { error } = await getSupabaseAdmin()
+      .from('user_games')
+      .delete()
+      .eq('user_id', userId)
+      .eq('game_id', gameId);
+    if (error) {
+      this.logger.error(`Remove user game failed: ${error.message}`);
+      throw new InternalServerErrorException(
+        'Unable to remove the game right now',
+      );
+    }
+
+    // Idempotent: removing a game that is already gone is still success.
+    return { ok: true, gameId };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings — persisted per-user preferences
+  // ---------------------------------------------------------------------------
+
+  /** Stored preferences merged over defaults; a missing row/table reads as defaults. */
+  async getSettings(userId: string): Promise<{ preferences: UserSettingsPreferences }> {
+    const { data, error } = await getSupabaseAdmin()
+      .from('user_settings')
+      .select('preferences')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      // Settings are non-critical: the page still renders with defaults and
+      // saving reports a clear error until the migration is applied.
+      this.logger.warn(`Read user_settings failed: ${error.message}`);
+      return { preferences: DEFAULT_SETTINGS };
+    }
+
+    const stored = (data?.preferences ?? {}) as Partial<UserSettingsPreferences>;
+    return {
+      preferences: {
+        notify: { ...DEFAULT_SETTINGS.notify, ...stored.notify },
+      },
+    };
+  }
+
+  async saveSettings(userId: string, dto: UpdateSettingsDto) {
+    const current = await this.getSettings(userId);
+    const preferences: UserSettingsPreferences = {
+      notify: { ...current.preferences.notify },
+    };
+
+    if (dto.notify) {
+      if (typeof dto.notify.orderUpdates === 'boolean') {
+        preferences.notify.orderUpdates = dto.notify.orderUpdates;
+      }
+      if (typeof dto.notify.promotions === 'boolean') {
+        preferences.notify.promotions = dto.notify.promotions;
+      }
+      if (typeof dto.notify.announcements === 'boolean') {
+        preferences.notify.announcements = dto.notify.announcements;
+      }
+    }
+
+    const { error } = await getSupabaseAdmin()
+      .from('user_settings')
+      .upsert(
+        {
+          user_id: userId,
+          preferences,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' },
+      )
+      .select('preferences')
+      .single();
+
+    if (error) {
+      this.logger.error(`Save user_settings failed: ${error.message}`);
+      throw new InternalServerErrorException('Unable to save settings right now');
+    }
+
+    // Return what we just wrote — no dependency on the round trip.
+    return { preferences };
+  }
+
+  /**
+   * "Sign out everywhere": GoTrue's global logout with the customer's own
+   * access token revokes every refresh token they hold (all devices). The
+   * caller then clears its local session cookie.
+   */
+  async revokeAllSessions(accessToken: string) {
+    const { error } = await getSupabaseAdmin().auth.admin.signOut(
+      accessToken,
+      'global',
+    );
+    if (error) {
+      this.logger.error(`Global sign-out failed: ${error.message}`);
+      throw new InternalServerErrorException(
+        'Unable to sign out other sessions right now',
+      );
+    }
+    return { ok: true };
   }
 
   /**

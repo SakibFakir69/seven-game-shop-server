@@ -29,6 +29,8 @@ const CUSTOMER_VISIBILITY = {
   audiences: ['all', 'customers'],
 } as const;
 
+const ALL_TYPES = ['info', 'promo', 'alert', 'maintenance'] as const;
+
 @Injectable()
 export class NotificationsService {
   constructor(private readonly supabase: SupabaseService) {}
@@ -192,17 +194,54 @@ export class NotificationsService {
   }
 
   /**
-   * Broadcasts a customer may actually see: already sent, in-app only, and
-   * addressed to everyone or specifically to customers. Drafts, scheduled,
-   * archived, e-mail/push-only and admin-only broadcasts stay out.
+   * Notification categories this customer still wants (from
+   * `user_settings.preferences.notify`). A missing row/table or unreadable
+   * preferences means "everything on" — filtering is an enhancement, never a
+   * reason to hide the inbox.
    */
-  private customerQuery(columns: string) {
+  private async allowedTypes(userId: string): Promise<string[]> {
+    const { data, error } = await this.supabase.client
+      .from('user_settings')
+      .select('preferences')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) return [...ALL_TYPES];
+
+    const notify = ((data?.preferences ?? {}) as {
+      notify?: Record<string, unknown>;
+    }).notify;
+    const allowed = new Set<string>(ALL_TYPES);
+
+    if (notify?.orderUpdates === false) {
+      allowed.delete('info');
+      allowed.delete('alert');
+    }
+    if (notify?.promotions === false) allowed.delete('promo');
+    if (notify?.announcements === false) allowed.delete('maintenance');
+
+    return [...allowed];
+  }
+
+  /**
+   * Broadcasts a customer may actually see: already sent, in-app only,
+   * addressed to everyone or specifically to customers, and in a category
+   * they still want. Drafts, scheduled, archived, e-mail/push-only and
+   * admin-only broadcasts stay out. `types` comes from `allowedTypes` so one
+   * request reads the customer's settings only once.
+   */
+  private customerQuery(
+    columns: string,
+    types: string[],
+    options?: { count?: 'exact'; head?: boolean },
+  ) {
     return this.supabase.client
       .from('notifications')
-      .select(columns)
+      .select(columns, options)
       .eq('status', 'sent')
       .eq('channel', 'in_app')
-      .in('audience', CUSTOMER_VISIBILITY.audiences);
+      .in('audience', CUSTOMER_VISIBILITY.audiences)
+      .in('type', types);
   }
 
   private async readIds(userId: string): Promise<Set<string>> {
@@ -218,18 +257,30 @@ export class NotificationsService {
   async listForCustomer(userId: string, page = 1, limit = 20) {
     const safeLimit = Math.min(Math.max(Math.trunc(limit) || 1, 1), 100);
     const safePage = Math.max(Math.trunc(page) || 1, 1);
+    const types = await this.allowedTypes(userId);
 
-    const [listResult, countResult] = await Promise.all([
-      this.customerQuery('*')
+    // Every category muted: an honest empty page instead of a query with an
+    // empty `in.()` list (not accepted by PostgREST).
+    if (types.length === 0) {
+      return {
+        data: [],
+        pagination: {
+          page: safePage,
+          limit: safeLimit,
+          total: 0,
+          totalPages: 0,
+        },
+        unread_count: 0,
+      };
+    }
+
+    const [listResult, countResult, unread] = await Promise.all([
+      this.customerQuery('*', types)
         .order('sent_at', { ascending: false, nullsFirst: false })
         .order('created_at', { ascending: false })
         .range((safePage - 1) * safeLimit, safePage * safeLimit - 1),
-      this.supabase.client
-        .from('notifications')
-        .select('id', { count: 'exact', head: true })
-        .eq('status', 'sent')
-        .eq('channel', 'in_app')
-        .in('audience', CUSTOMER_VISIBILITY.audiences),
+      this.customerQuery('id', types, { count: 'exact', head: true }),
+      this.unreadCountFor(userId, types),
     ]);
     if (listResult.error) this.fail('list', listResult.error);
     if (countResult.error) this.fail('count', countResult.error);
@@ -249,14 +300,17 @@ export class NotificationsService {
         total,
         totalPages: total ? Math.ceil(total / safeLimit) : 0,
       },
-      unread_count: await this.unreadCountFor(userId),
+      unread_count: unread,
     };
   }
 
   /** How many visible broadcasts this user has not opened yet. */
-  async unreadCountFor(userId: string) {
+  async unreadCountFor(userId: string, types?: string[]) {
+    const allowed = types ?? (await this.allowedTypes(userId));
+    if (allowed.length === 0) return 0;
+
     const [visible, read] = await Promise.all([
-      this.customerQuery('*'),
+      this.customerQuery('*', allowed),
       this.readIds(userId),
     ]);
     if (visible.error) this.fail('count unread', visible.error);
@@ -265,13 +319,14 @@ export class NotificationsService {
 
   /** Mark one broadcast as read for this user (idempotent). */
   async markRead(userId: string, notificationId: string) {
-    const { data: exists, error: lookupError } = await this.supabase.client
-      .from('notifications')
-      .select('id')
+    const types = await this.allowedTypes(userId);
+    if (types.length === 0) throw new NotFoundException('Notification not found');
+
+    const { data: exists, error: lookupError } = await this.customerQuery(
+      'id',
+      types,
+    )
       .eq('id', notificationId)
-      .eq('status', 'sent')
-      .eq('channel', 'in_app')
-      .in('audience', CUSTOMER_VISIBILITY.audiences)
       .maybeSingle();
     if (lookupError) this.fail('load notification', lookupError);
     if (!exists) throw new NotFoundException('Notification not found');
@@ -281,12 +336,19 @@ export class NotificationsService {
       { onConflict: 'user_id,notification_id', ignoreDuplicates: true },
     );
     if (error) this.fail('mark read', error);
-    return { ok: true, id: notificationId, unread_count: await this.unreadCountFor(userId) };
+    return {
+      ok: true,
+      id: notificationId,
+      unread_count: await this.unreadCountFor(userId, types),
+    };
   }
 
   /** Mark every visible broadcast as read for this user. */
   async markAllRead(userId: string) {
-    const visible = await this.customerQuery('*');
+    const types = await this.allowedTypes(userId);
+    if (types.length === 0) return { ok: true, marked: 0, unread_count: 0 };
+
+    const visible = await this.customerQuery('*', types);
     if (visible.error) this.fail('load notifications', visible.error);
     const ids = (visible.data ?? []).map((row: any) => row.id as string);
     if (ids.length === 0) return { ok: true, marked: 0, unread_count: 0 };
