@@ -9,6 +9,7 @@ type GameRow = {
   name: string;
   slug: string;
   is_active: boolean;
+  is_published?: boolean;
   requires_uid: boolean;
   requires_server_id: boolean;
 };
@@ -18,6 +19,7 @@ const MLBB: GameRow = {
   name: 'mlbb',
   slug: 'mlbb',
   is_active: true,
+  is_published: true,
   requires_uid: true,
   requires_server_id: false,
 };
@@ -79,6 +81,14 @@ describe('PlayersService', () => {
     await expect(
       service.verify({ slug: 'missing-game', playerId: '12345678' }, 'customer-1'),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('rejects an unpublished game', async () => {
+    const service = await buildService({ ...MLBB, is_published: false });
+
+    await expect(
+      service.verify({ gameId: MLBB.id, playerId: '123456789' }, 'customer-1'),
+    ).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('rejects a request with neither gameId nor slug', async () => {

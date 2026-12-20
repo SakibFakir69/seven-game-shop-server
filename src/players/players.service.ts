@@ -63,13 +63,15 @@ export class PlayersService {
 
     let query = this.supabase.client
       .from('games')
-      .select('id, name, slug, is_active, requires_uid, requires_server_id');
+      .select(
+        'id, name, slug, is_active, is_published, requires_uid, requires_server_id',
+      );
     query = gameId ? query.eq('id', gameId) : query.eq('slug', slug!);
 
     const { data: game, error } = await query.maybeSingle();
     if (error) this.fail('Fetch game for verification', error);
     if (!game) throw new NotFoundException('Game not found');
-    if (game.is_active === false) {
+    if (game.is_active === false || game.is_published === false) {
       throw new BadRequestException('Game is not available');
     }
 
