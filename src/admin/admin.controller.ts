@@ -15,6 +15,7 @@ import { AuthGuard } from '@nestjs/passport';
 import { RolesGuard } from '../auth/roles.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
 import { OrderService } from '../orders/orders.service.js';
+import { SupplierOrdersService } from '../pricing/supplier-orders.service.js';
 
 export class OrderActionDto {
   @IsOptional()
@@ -53,7 +54,10 @@ export class OrderListQueryDto {
 @UseGuards(AuthGuard('supabase'), RolesGuard)
 @Roles('admin')
 export class AdminOrderController {
-  constructor(private readonly orders: OrderService) {}
+  constructor(
+    private readonly orders: OrderService,
+    private readonly supplierOrders: SupplierOrdersService,
+  ) {}
 
   /**
    * Orders list.
@@ -117,6 +121,21 @@ export class AdminOrderController {
     @Req() req: any,
   ) {
     return this.orders.markDelivered(id, req.user.id);
+  }
+
+  /** Submit (or safely retry) the confirmed order to the supplier for auto top-up. */
+  @Post(':id/submit-supplier')
+  submitSupplier(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Req() req: any,
+  ) {
+    return this.supplierOrders.submitForOrder(id, req.user.id);
+  }
+
+  /** Pull the latest supplier status (webhook safety net). */
+  @Post(':id/supplier-sync')
+  syncSupplier(@Param('id', new ParseUUIDPipe()) id: string, @Req() req: any) {
+    return this.supplierOrders.syncOrderStatus(id, req.user.id);
   }
 
   /** Admin couldn't complete the manual top-up. */

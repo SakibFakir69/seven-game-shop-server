@@ -1,0 +1,747 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+
+import { SupabaseService } from '../supabase/supabase.service.js';
+import {
+  RechargeGamesApiError,
+  RechargeGamesClient,
+  type RechargeGamesBatchResult,
+  type RechargeGamesOrder,
+} from './rechargegames.client.js';
+
+interface SupplierAuditInput {
+  orderId: string;
+  action: string;
+  actorId?: string | null;
+  actorRole?: 'admin' | 'customer' | 'system';
+  fromStatus?: string | null;
+  toStatus?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+function parseObject(value: unknown): Record<string, any> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, any>;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, any>;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return {};
+}
+
+function asOrderIds(order: any): string[] {
+  const fromColumn = Array.isArray(order?.supplier_order_ids)
+    ? order.supplier_order_ids.filter((id: unknown) => typeof id === 'string' && id)
+    : [];
+  if (fromColumn.length > 0) return fromColumn;
+  return order?.supplier_order_id ? [String(order.supplier_order_id)] : [];
+}
+
+function extractResponse(
+  response: RechargeGamesBatchResult | null | undefined,
+): {
+  orders: RechargeGamesOrder[];
+  errors: string[];
+  summary?: { created?: number; existing?: number; failed?: number };
+} {
+  if (!response || typeof response !== 'object') {
+    return { orders: [], errors: ['Empty response from RechargeGames'] };
+  }
+  if (response.results && Array.isArray(response.results)) {
+    const orders: RechargeGamesOrder[] = [];
+    const errors: string[] = [];
+    for (const row of response.results) {
+      if (row?.order?.order_id) {
+        orders.push(row.order);
+      } else if (row?.error) {
+        errors.push(row.error.message || row.error.code || 'Supplier order failed');
+      }
+    }
+    return { orders, errors, summary: response.summary };
+  }
+  if (response.order_id) {
+    return { orders: [response as unknown as RechargeGamesOrder], errors: [] };
+  }
+  return { orders: [], errors: ['RechargeGames did not return an order id'] };
+}
+
+@Injectable()
+export class SupplierOrdersService {
+  private readonly logger = new Logger(SupplierOrdersService.name);
+
+  constructor(
+    private readonly supabase: SupabaseService,
+    private readonly recharge: RechargeGamesClient,
+  ) {}
+
+  private async audit(input: SupplierAuditInput): Promise<void> {
+    const { error } = await this.supabase.client
+      .from('order_audit_logs')
+      .insert({
+        order_id: input.orderId,
+        action: input.action,
+        actor_id: input.actorId ?? null,
+        actor_role: input.actorRole ?? 'system',
+        from_status: input.fromStatus ?? null,
+        to_status: input.toStatus ?? null,
+        metadata: input.metadata ?? {},
+      });
+    if (error) {
+      this.logger.warn(
+        `Supplier audit log failed for order ${input.orderId}: ${error.message}`,
+      );
+    }
+  }
+
+  private async getSupplierId(): Promise<string | null> {
+    const { data } = await this.supabase.client
+      .from('suppliers')
+      .select('id')
+      .eq('slug', 'rechargegames')
+      .maybeSingle();
+    return data?.id ?? null;
+  }
+
+  private async loadOrder(orderId: string): Promise<any> {
+    const { data, error } = await this.supabase.client
+      .from('orders')
+      .select('*')
+      .eq('id', orderId)
+      .maybeSingle();
+    if (error) throw new BadRequestException('Unable to load order');
+    if (!data) throw new NotFoundException('Order not found');
+    return data;
+  }
+
+  private async findOrderBySupplierOrderId(
+    supplierOrderId: string,
+  ): Promise<any | null> {
+    const primary = await this.supabase.client
+      .from('orders')
+      .select('*')
+      .eq('supplier_order_id', supplierOrderId)
+      .maybeSingle();
+    if (primary.error) {
+      this.logger.warn(`Lookup order by supplier id failed: ${primary.error.message}`);
+    }
+    if (primary.data) return primary.data;
+
+    // `contains()` serializes JS arrays as Postgres `{...}` literals, which
+    // PostgREST rejects for jsonb columns. Use an explicit JSON array filter.
+    const secondary = await this.supabase.client
+      .from('orders')
+      .select('*')
+      .filter('supplier_order_ids', 'cs', JSON.stringify([supplierOrderId]))
+      .limit(1)
+      .maybeSingle();
+    if (secondary.error) {
+      this.logger.warn(
+        `Lookup order by supplier id array failed: ${secondary.error.message}`,
+      );
+    }
+    return secondary.data ?? null;
+  }
+
+  private supplierError(error: unknown): string {
+    if (error instanceof RechargeGamesApiError) return error.message;
+    if (error instanceof Error) return error.message;
+    return String(error);
+  }
+
+  /**
+   * Submit a confirmed order to RechargeGames. Safe to call repeatedly: when a
+   * supplier order already exists this is a no-op, and buyer_ref is the order
+   * number so a retry after a timeout returns the existing supplier order.
+   */
+  async submitForOrder(orderId: string, actorId?: string | null) {
+    const order = await this.loadOrder(orderId);
+
+    if (order.supplier_order_id) {
+      return {
+        submitted: true,
+        alreadySubmitted: true,
+        supplierOrderIds: asOrderIds(order),
+        supplierStatus: order.supplier_status ?? 'pending',
+        order,
+      };
+    }
+
+    if (!order.supplier_id || !order.supplier_product_key) {
+      throw new BadRequestException(
+        'This order is not linked to a supplier product, so it must be fulfilled manually.',
+      );
+    }
+    if (order.status !== 'confirmed') {
+      throw new ConflictException(
+        'Order must be confirmed before submitting the supplier top-up.',
+      );
+    }
+    if (!order.player_id) {
+      throw new BadRequestException('Order has no player ID for supplier top-up.');
+    }
+    if (!this.recharge.isConfigured()) {
+      throw new BadRequestException(
+        'RechargeGames API key is not configured on the server. Set RECHARGEGAME_API_KEY before submitting orders.',
+      );
+    }
+
+    const snapshot = parseObject(order.pricing_snapshot);
+    const notes = parseObject(order.notes);
+    let packageName: string =
+      typeof snapshot.packageName === 'string' && snapshot.packageName
+        ? snapshot.packageName
+        : String(order.product_name ?? '');
+
+    if (order.package_id) {
+      const { data: pkg } = await this.supabase.client
+        .from('packages')
+        .select('name, supplier_available')
+        .eq('id', order.package_id)
+        .maybeSingle();
+      if (pkg?.name) packageName = pkg.name;
+      if (pkg?.supplier_available === false) {
+        // Still allow the attempt — the supplier API is authoritative.
+        this.logger.warn(
+          `Order ${order.order_number} package is flagged unavailable; submitting anyway.`,
+        );
+      }
+    }
+
+    const quantity = Math.min(
+      Math.max(Math.trunc(Number(order.quantity) || 1), 1),
+      999,
+    );
+    const payload = {
+      product: packageName,
+      product_key: String(order.supplier_product_key),
+      player_id: String(order.player_id),
+      server_id:
+        notes.serverId !== undefined && notes.serverId !== null && String(notes.serverId).trim()
+          ? String(notes.serverId).trim()
+          : undefined,
+      quantity,
+      buyer_ref: String(order.order_number),
+      note: `Seven Game Shop order ${order.order_number}`,
+      extra: { orderId: order.id, orderNumber: order.order_number },
+      test: /^(1|true|yes)$/i.test(process.env.RECHARGEGAME_TEST_MODE ?? ''),
+    };
+
+    let response: RechargeGamesBatchResult;
+    try {
+      response = await this.recharge.createOrder(payload);
+    } catch (error) {
+      const message = this.supplierError(error);
+      await this.audit({
+        orderId: order.id,
+        action: 'supplier_order_failed',
+        actorId: actorId ?? null,
+        actorRole: actorId ? 'admin' : 'system',
+        metadata: {
+          stage: 'submit',
+          error: message,
+          code: error instanceof RechargeGamesApiError ? error.code : undefined,
+          httpStatus:
+            error instanceof RechargeGamesApiError ? error.status : undefined,
+        },
+      });
+      throw new BadRequestException(`RechargeGames order failed: ${message}`);
+    }
+
+    const parsed = extractResponse(response);
+    const supplierOrders = parsed.orders;
+    const supplierOrderIds = supplierOrders
+      .map((o) => String(o.order_id))
+      .filter(Boolean);
+
+    if (supplierOrderIds.length === 0) {
+      const message =
+        parsed.errors.join('; ') || 'RechargeGames did not create an order';
+      await this.audit({
+        orderId: order.id,
+        action: 'supplier_order_failed',
+        actorId: actorId ?? null,
+        actorRole: actorId ? 'admin' : 'system',
+        metadata: { stage: 'submit', error: message, errors: parsed.errors },
+      });
+      throw new BadRequestException(`RechargeGames order failed: ${message}`);
+    }
+
+    const statuses = supplierOrders.map((o) =>
+      String(o.status ?? 'pending').toLowerCase(),
+    );
+    const supplierStatus = statuses.every((s) => s === 'delivered')
+      ? 'delivered'
+      : statuses.every((s) => s === 'failed')
+        ? 'failed'
+        : statuses.some((s) => s === 'pending')
+          ? 'pending'
+          : statuses[0];
+
+    const now = new Date().toISOString();
+    const update: Record<string, unknown> = {
+      supplier_id: order.supplier_id,
+      supplier_order_id: supplierOrderIds[0],
+      supplier_order_ids: supplierOrderIds,
+      supplier_status: supplierStatus,
+      supplier_submitted_at: now,
+      supplier_updated_at: now,
+      updated_at: now,
+      supplier_failure_reason:
+        parsed.errors.length > 0 ? parsed.errors.join('; ').slice(0, 1000) : null,
+    };
+
+    let updated: any;
+    const updateResult = await this.supabase.client
+      .from('orders')
+      .update(update)
+      .eq('id', order.id)
+      .select('*')
+      .maybeSingle();
+    if (updateResult.error) {
+      this.logger.error(
+        `Failed to store supplier order for ${order.order_number}: ${updateResult.error.message}`,
+      );
+      throw new BadRequestException(
+        'Supplier order was created but could not be saved. Retry confirmation safely — the same buyer_ref will return the existing order.',
+      );
+    }
+    updated = updateResult.data;
+
+    await this.audit({
+      orderId: order.id,
+      action: 'supplier_order_submitted',
+      actorId: actorId ?? null,
+      actorRole: actorId ? 'admin' : 'system',
+      metadata: {
+        supplierOrderIds,
+        supplierStatus,
+        created: parsed.summary?.created,
+        existing: parsed.summary?.existing,
+        failed: parsed.summary?.failed,
+        errors: parsed.errors,
+        testMode: payload.test === true,
+      },
+    });
+
+    // A test/small order may already be terminal in the create response;
+    // otherwise the webhook (or status sync) finishes it.
+    if (supplierStatus === 'delivered') {
+      updated = await this.applyFinalSupplierState(
+        updated,
+        'delivered',
+        supplierOrders[0],
+        { source: 'submit_response' },
+      );
+    } else if (supplierStatus === 'failed') {
+      updated = await this.applyFinalSupplierState(
+        updated,
+        'failed',
+        supplierOrders[0],
+        { source: 'submit_response' },
+      );
+    }
+
+    return {
+      submitted: true,
+      alreadySubmitted: false,
+      supplierOrderIds,
+      supplierStatus,
+      errors: parsed.errors,
+      order: updated,
+    };
+  }
+
+  private async countDistinctEventParts(
+    orderId: string,
+    supplierOrderIds: string[],
+    eventType: 'order.delivered' | 'order.failed',
+  ): Promise<number> {
+    const { data, error } = await this.supabase.client
+      .from('supplier_webhook_events')
+      .select('supplier_order_id')
+      .eq('order_id', orderId)
+      .eq('event_type', eventType)
+      .in('supplier_order_id', supplierOrderIds);
+    if (error) return 0;
+    return new Set(
+      (data ?? [])
+        .map((row: any) => row.supplier_order_id)
+        .filter(Boolean),
+    ).size;
+  }
+
+  private async applyFinalSupplierState(
+    order: any,
+    finalStatus: 'delivered' | 'failed',
+    data: Partial<RechargeGamesOrder> | null | undefined,
+    options: { actorId?: string | null; source?: string } = {},
+  ): Promise<any> {
+    const now = new Date().toISOString();
+    const fromStatus = order.status;
+
+    if (finalStatus === 'delivered') {
+      const deliveryNote =
+        typeof data?.delivery_note === 'string' ? data.delivery_note : null;
+      const update: Record<string, unknown> = {
+        supplier_status: 'delivered',
+        supplier_updated_at: now,
+        updated_at: now,
+      };
+      if (deliveryNote) update.supplier_delivery_note = deliveryNote;
+      if (order.status !== 'rejected') {
+        update.status = 'delivered';
+        update.completed_at = order.completed_at ?? now;
+        if (order.supplier_failure_reason) update.supplier_failure_reason = null;
+      }
+      const { data: updated, error } = await this.supabase.client
+        .from('orders')
+        .update(update)
+        .eq('id', order.id)
+        .select('*')
+        .maybeSingle();
+      if (error) {
+        this.logger.error(`Failed to mark order delivered: ${error.message}`);
+        return order;
+      }
+      const changed =
+        fromStatus !== updated?.status || order.supplier_status !== 'delivered';
+      if (changed) {
+        await this.audit({
+          orderId: order.id,
+          action: 'supplier_order_delivered',
+          actorId: options.actorId ?? null,
+          actorRole: options.actorId ? 'admin' : 'system',
+          fromStatus,
+          toStatus: updated?.status ?? fromStatus,
+          metadata: {
+            supplierOrderId: data?.order_id ?? order.supplier_order_id,
+            deliveryNotePresent: Boolean(deliveryNote),
+            test: data?.test ?? false,
+            source: options.source ?? 'webhook',
+          },
+        });
+      }
+      return updated ?? order;
+    }
+
+    // failed
+    const failureReason =
+      typeof data?.failure_reason === 'string' && data.failure_reason
+        ? data.failure_reason
+        : 'Supplier could not fulfil this order';
+    const update: Record<string, unknown> = {
+      supplier_status: 'failed',
+      supplier_failure_reason: failureReason.slice(0, 1000),
+      supplier_updated_at: now,
+      updated_at: now,
+    };
+    // Never downgrade a delivered or rejected order automatically.
+    const canFail = order.status === 'confirmed' || order.status === 'submitted' || order.status === 'failed';
+    if (canFail) update.status = 'failed';
+
+    const { data: updated, error } = await this.supabase.client
+      .from('orders')
+      .update(update)
+      .eq('id', order.id)
+      .select('*')
+      .maybeSingle();
+    if (error) {
+      this.logger.error(`Failed to mark order failed: ${error.message}`);
+      return order;
+    }
+    const changed =
+      order.supplier_status !== 'failed' ||
+      (canFail && fromStatus !== 'failed');
+    if (changed) {
+      await this.audit({
+        orderId: order.id,
+        action: 'supplier_order_failed',
+        actorId: options.actorId ?? null,
+        actorRole: options.actorId ? 'admin' : 'system',
+        fromStatus,
+        toStatus: updated?.status ?? fromStatus,
+        metadata: {
+          supplierOrderId: data?.order_id ?? order.supplier_order_id,
+          failureReason,
+          source: options.source ?? 'webhook',
+        },
+      });
+    }
+    return updated ?? order;
+  }
+
+  private async applyPartialProgress(
+    order: any,
+    status: 'partially_delivered' | 'partially_failed',
+    data: Partial<RechargeGamesOrder> | null | undefined,
+  ): Promise<any> {
+    const now = new Date().toISOString();
+    const update: Record<string, unknown> = {
+      supplier_status: status,
+      supplier_updated_at: now,
+      updated_at: now,
+    };
+    if (status === 'partially_failed' && data?.failure_reason) {
+      update.supplier_failure_reason = String(data.failure_reason).slice(0, 1000);
+    }
+    if (status === 'partially_delivered' && data?.delivery_note) {
+      update.supplier_delivery_note = String(data.delivery_note);
+    }
+    const { data: updated, error } = await this.supabase.client
+      .from('orders')
+      .update(update)
+      .eq('id', order.id)
+      .select('*')
+      .maybeSingle();
+    if (error) return order;
+    await this.audit({
+      orderId: order.id,
+      action:
+        status === 'partially_delivered'
+          ? 'supplier_order_part_delivered'
+          : 'supplier_order_part_failed',
+      actorRole: 'system',
+      fromStatus: order.status,
+      toStatus: order.status,
+      metadata: {
+        supplierOrderId: data?.order_id ?? null,
+        supplierStatus: status,
+        failureReason: data?.failure_reason ?? undefined,
+      },
+    });
+    return updated ?? order;
+  }
+
+  private async applySupplierEvent(
+    order: any,
+    supplierOrderId: string,
+    status: 'delivered' | 'failed',
+    data: Partial<RechargeGamesOrder>,
+    source = 'webhook',
+  ): Promise<any> {
+    const ids = asOrderIds(order);
+    if (ids.length <= 1) {
+      return this.applyFinalSupplierState(order, status, data, { source });
+    }
+
+    const eventType =
+      status === 'delivered' ? 'order.delivered' : 'order.failed';
+    const parts = await this.countDistinctEventParts(order.id, ids, eventType);
+    if (parts >= ids.length) {
+      return this.applyFinalSupplierState(order, status, data, { source });
+    }
+    return this.applyPartialProgress(
+      order,
+      status === 'delivered' ? 'partially_delivered' : 'partially_failed',
+      data,
+    );
+  }
+
+  /**
+   * Verify + process a Standard Webhooks event from RechargeGames.
+   * Signature verification uses the raw request body.
+   */
+  async handleWebhook(
+    rawBody: string,
+    headers: Record<string, string | string[] | undefined>,
+  ) {
+    const verified = this.recharge.verifyWebhook(rawBody, headers);
+    if (!verified.valid) {
+      throw new UnauthorizedException(
+        verified.reason ?? 'Invalid webhook signature',
+      );
+    }
+
+    let event: any;
+    try {
+      event = JSON.parse(rawBody);
+    } catch {
+      throw new BadRequestException('Invalid webhook JSON body');
+    }
+
+    const headerId = Array.isArray(headers['webhook-id'])
+      ? headers['webhook-id'][0]
+      : headers['webhook-id'];
+    const eventId = String(event?.id ?? headerId ?? '').trim();
+    const eventType = String(event?.type ?? '').trim();
+    const data: Partial<RechargeGamesOrder> = parseObject(event?.data);
+
+    if (eventType === 'webhook.test') {
+      return { received: true, test: true };
+    }
+    if (eventType !== 'order.delivered' && eventType !== 'order.failed') {
+      return { received: true, ignored: true, type: eventType };
+    }
+
+    const supplierOrderId = String(
+      data.order_id ?? data.supplier_order_id ?? '',
+    ).trim();
+    if (!eventId || !supplierOrderId) {
+      throw new BadRequestException(
+        'Webhook event is missing an event id or supplier order id',
+      );
+    }
+
+    const order = await this.findOrderBySupplierOrderId(supplierOrderId);
+
+    // Record the event first for idempotency. Duplicate event IDs are ignored.
+    const supplierId = await this.getSupplierId();
+    const eventInsert = await this.supabase.client
+      .from('supplier_webhook_events')
+      .insert({
+        id: eventId,
+        supplier_id: supplierId,
+        event_type: eventType,
+        supplier_order_id: supplierOrderId,
+        order_id: order?.id ?? null,
+        payload: event,
+      });
+    if (eventInsert.error) {
+      if ((eventInsert.error as any).code === '23505') {
+        return { received: true, duplicate: true };
+      }
+      this.logger.warn(
+        `Webhook event log failed: ${eventInsert.error.message}`,
+      );
+    }
+
+    if (!order) {
+      this.logger.warn(
+        `RechargeGames webhook ${eventId} references unknown order ${supplierOrderId}`,
+      );
+      return { received: true, processed: false, reason: 'order_not_found' };
+    }
+
+    const status = eventType === 'order.delivered' ? 'delivered' : 'failed';
+    const updated = await this.applySupplierEvent(
+      order,
+      supplierOrderId,
+      status,
+      data,
+    );
+    return {
+      received: true,
+      processed: true,
+      orderId: updated?.id ?? order.id,
+      status: updated?.status ?? order.status,
+      supplierStatus: updated?.supplier_status ?? order.supplier_status,
+    };
+  }
+
+  /** Poll RechargeGames for the latest status (webhook safety net / retry). */
+  async syncOrderStatus(orderId: string, actorId?: string | null) {
+    const order = await this.loadOrder(orderId);
+    const ids = asOrderIds(order);
+    if (ids.length === 0) {
+      throw new BadRequestException(
+        'No supplier order has been submitted for this order yet.',
+      );
+    }
+    if (!this.recharge.isConfigured()) {
+      throw new BadRequestException(
+        'RechargeGames API key is not configured on the server.',
+      );
+    }
+
+    const parts: RechargeGamesOrder[] = [];
+    const errors: string[] = [];
+    for (const id of ids) {
+      try {
+        parts.push(await this.recharge.getOrder(id));
+      } catch (error) {
+        const message = this.supplierError(error);
+        errors.push(`${id}: ${message}`);
+        if (error instanceof RechargeGamesApiError && error.status === 404) {
+          continue;
+        }
+      }
+    }
+    if (parts.length === 0) {
+      throw new BadRequestException(
+        `Unable to fetch supplier order status${errors.length ? `: ${errors.join('; ')}` : ''}`,
+      );
+    }
+
+    const statuses = parts.map((p) => String(p.status ?? 'pending').toLowerCase());
+    const allDelivered = statuses.every((s) => s === 'delivered');
+    const allFailed = statuses.every((s) => s === 'failed');
+    const anyPending = statuses.some((s) => s !== 'delivered' && s !== 'failed');
+
+    if (allDelivered) {
+      return this.applyFinalSupplierState(order, 'delivered', parts[0], {
+        actorId,
+        source: 'status_sync',
+      });
+    }
+    if (allFailed && !anyPending) {
+      return this.applyFinalSupplierState(order, 'failed', parts[0], {
+        actorId,
+        source: 'status_sync',
+      });
+    }
+
+    // Mixed terminal or still pending: keep order confirmed, record progress.
+    const now = new Date().toISOString();
+    const supplierStatus = anyPending
+      ? 'pending'
+      : statuses.includes('delivered')
+        ? 'partially_delivered'
+        : 'partially_failed';
+    const update: Record<string, unknown> = {
+      supplier_status: supplierStatus,
+      supplier_updated_at: now,
+      updated_at: now,
+    };
+    if (parts.some((p) => p.delivery_note)) {
+      update.supplier_delivery_note = parts
+        .map((p) => p.delivery_note)
+        .filter(Boolean)
+        .join('\n');
+    }
+    if (parts.some((p) => p.failure_reason)) {
+      update.supplier_failure_reason = parts
+        .map((p) => p.failure_reason)
+        .filter(Boolean)
+        .join('; ')
+        .slice(0, 1000);
+    }
+    const { data: updated, error } = await this.supabase.client
+      .from('orders')
+      .update(update)
+      .eq('id', order.id)
+      .select('*')
+      .maybeSingle();
+    if (error) {
+      throw new BadRequestException('Unable to update order supplier status');
+    }
+    if (supplierStatus !== order.supplier_status) {
+      await this.audit({
+        orderId: order.id,
+        action: 'supplier_order_synced',
+        actorId: actorId ?? null,
+        actorRole: actorId ? 'admin' : 'system',
+        fromStatus: order.status,
+        toStatus: updated?.status ?? order.status,
+        metadata: {
+          supplierStatus,
+          errors,
+          source: 'status_sync',
+        },
+      });
+    }
+    return updated ?? order;
+  }
+}

@@ -18,6 +18,7 @@ import { OrdersModule } from './orders/orders.module.js';
 import { PackagesModule } from './packages/packages.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
 import { PlayersModule } from './players/players.module.js';
+import { PricingModule } from './pricing/pricing.module.js';
 import { ReportsModule } from './reports/reports.module.js';
 import { SettingsModule } from './settings/settings.module.js';
 import { SupabaseModule } from './supabase/supabase.module.js';
@@ -49,6 +50,9 @@ import { SupportModule } from './support/support.module.js';
     OrdersModule,
     PaymentsModule,
     FinanceModule,
+
+    // Supplier pricing / auto top-up
+    PricingModule,
 
     // Other admin modules
     BannersModule,

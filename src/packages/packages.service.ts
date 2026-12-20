@@ -66,7 +66,10 @@ export class PackagesService {
       currency: dto.currency ?? 'BDT',
       region: dto.region ?? null,
       package_identifier: dto.packageIdentifier || null,
+      pricing_mode: 'MANUAL',
       ...(dto.isActive !== undefined ? { is_active: dto.isActive } : {}),
+      is_published: dto.isActive ?? true,
+      supplier_available: true,
       ...(dto.displayOrder !== undefined ? { display_order: dto.displayOrder } : {}),
     };
   }
@@ -142,13 +145,19 @@ export class PackagesService {
     if (dto.price !== undefined) updateData.price = dto.price;
     if (dto.sellingPrice !== undefined) {
       updateData.selling_price = dto.sellingPrice;
+      // An explicit price edit from the legacy Packages screen is a manual
+      // override; automatic supplier sync must not overwrite it later.
+      updateData.pricing_mode = 'MANUAL';
     }
     if (dto.currency !== undefined) updateData.currency = dto.currency;
     if (dto.region !== undefined) updateData.region = dto.region;
     if (dto.packageIdentifier !== undefined) {
       updateData.package_identifier = dto.packageIdentifier || null;
     }
-    if (dto.isActive !== undefined) updateData.is_active = dto.isActive;
+    if (dto.isActive !== undefined) {
+      updateData.is_active = dto.isActive;
+      updateData.is_published = dto.isActive;
+    }
     if (dto.displayOrder !== undefined) {
       updateData.display_order = dto.displayOrder;
     }
@@ -174,7 +183,11 @@ export class PackagesService {
   async setActive(id: string, isActive: boolean) {
     const { data, error } = await this.supabase.client
       .from('packages')
-      .update({ is_active: isActive, updated_at: new Date().toISOString() })
+      .update({
+        is_active: isActive,
+        is_published: isActive,
+        updated_at: new Date().toISOString(),
+      })
       .eq('id', id)
       .select()
       .maybeSingle();
@@ -202,18 +215,23 @@ export class PackagesService {
   async listActiveForGame(gameId: string) {
     const { data: game, error: gameError } = await this.supabase.client
       .from('games')
-      .select('id, is_active')
+      .select('id, is_active, is_published')
       .eq('id', gameId)
       .maybeSingle();
 
     if (gameError) this.fail('Fetch game', gameError);
-    if (!game || !game.is_active) throw new NotFoundException('Game not found');
+    if (!game || !game.is_active || game.is_published === false) {
+      throw new NotFoundException('Game not found');
+    }
 
     const { data, error } = await this.supabase.client
       .from('packages')
       .select(PUBLIC_PACKAGE_FIELDS)
       .eq('game_id', gameId)
       .eq('is_active', true)
+      .eq('is_published', true)
+      .eq('supplier_available', true)
+      .gt('selling_price', 0)
       .order('display_order', { ascending: true })
       .order('created_at', { ascending: true });
 

@@ -1,0 +1,1568 @@
+import {
+  BadRequestException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { SupabaseService } from '../supabase/supabase.service.js';
+import {
+  nearlyEqual,
+  numericOrNull,
+  round2,
+  suggestedSellingPrice,
+  supplierCostBdt,
+  type PricingMode,
+} from './pricing.math.js';
+import { RechargeGamesClient } from './rechargegames.client.js';
+import {
+  RechargeGamesApiError,
+  type RechargeGamesCatalog,
+  type RechargeGamesCategory,
+  type RechargeGamesGroup,
+  type RechargeGamesProduct,
+} from './rechargegames.client.js';
+import type {
+  PricingHistoryQueryDto,
+  SyncSupplierDto,
+  UpdatePackagePricingDto,
+  UpdatePricingSettingsDto,
+} from './dto/pricing.dto.js';
+
+export interface PricingActor {
+  id?: string | null;
+  email?: string | null;
+  name?: string | null;
+  role?: string | null;
+}
+
+export interface SyncSummary {
+  supplier: string;
+  gamesProcessed: number;
+  gamesCreated: number;
+  gamesLinked: number;
+  packagesCreated: number;
+  packagesUpdated: number;
+  packagesUnchanged: number;
+  packagesDiscontinued: number;
+  packagesOutOfStock: number;
+  errors: string[];
+}
+
+interface NormalizedProduct {
+  key: string;
+  id: string;
+  name: string;
+  price: number;
+  region: string | null;
+  outOfStock: boolean;
+  delivery: string | null;
+}
+
+interface PricingHistoryInput {
+  gameId?: string | null;
+  packageId?: string | null;
+  supplierId?: string | null;
+  action: string;
+  source?: 'admin' | 'supplier_sync' | 'system';
+  actorId?: string | null;
+  oldValues?: Record<string, unknown>;
+  newValues?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}
+
+const SUPPLIER_SLUG = 'rechargegames';
+const MAX_PRICE = 10_000_000;
+
+@Injectable()
+export class PricingService {
+  private readonly logger = new Logger(PricingService.name);
+
+  constructor(
+    private readonly supabase: SupabaseService,
+    private readonly recharge: RechargeGamesClient,
+  ) {}
+
+  private fail(action: string, error: unknown): never {
+    const message =
+      typeof error === 'object' && error && 'message' in error
+        ? String((error as { message?: unknown }).message)
+        : String(error);
+    this.logger.error(`${action} failed: ${message}`);
+    throw new InternalServerErrorException(
+      'Unable to process pricing request right now',
+    );
+  }
+
+  private actorId(actor?: PricingActor | null): string | null {
+    return actor?.id ?? null;
+  }
+
+  private async logHistory(input: PricingHistoryInput): Promise<void> {
+    const { error } = await this.supabase.client
+      .from('pricing_history')
+      .insert({
+        game_id: input.gameId ?? null,
+        package_id: input.packageId ?? null,
+        supplier_id: input.supplierId ?? null,
+        action: input.action,
+        source: input.source ?? 'admin',
+        actor_id: input.actorId ?? null,
+        old_values: input.oldValues ?? {},
+        new_values: input.newValues ?? {},
+        metadata: input.metadata ?? {},
+      });
+    if (error) {
+      this.logger.warn(`Pricing history log failed: ${error.message}`);
+    }
+  }
+
+  private async getSupplierBySlug(slug = SUPPLIER_SLUG): Promise<any> {
+    const { data, error } = await this.supabase.client
+      .from('suppliers')
+      .select('*')
+      .eq('slug', slug)
+      .maybeSingle();
+    if (error) this.fail('Fetch supplier', error);
+    if (!data) {
+      throw new InternalServerErrorException(
+        'Supplier is not configured in the database. Apply the pricing migration first.',
+      );
+    }
+    return data;
+  }
+
+  private supplierInfo(supplier: any) {
+    if (!supplier) return null;
+    return {
+      id: supplier.id,
+      name: supplier.name,
+      slug: supplier.slug,
+      api_base_url: supplier.api_base_url,
+      is_active: supplier.is_active,
+      configured: this.recharge.isConfigured(),
+      webhook_configured: Boolean(
+        (process.env.RECHARGEGAME_WEBHOOK_SECRET ?? '').trim(),
+      ),
+    };
+  }
+
+  private async fetchGameRow(gameId: string): Promise<any> {
+    const { data, error } = await this.supabase.client
+      .from('games')
+      .select('*')
+      .eq('id', gameId)
+      .maybeSingle();
+    if (error) this.fail('Fetch game', error);
+    if (!data) throw new NotFoundException('Game not found');
+    return data;
+  }
+
+  decoratePackage(pkg: any, game: any) {
+    const supplierPrice = numericOrNull(pkg.supplier_price);
+    // Game settings are authoritative; package columns are only a fallback
+    // snapshot when a package is decorated without its game row.
+    const rate = game
+      ? numericOrNull(game.exchange_rate)
+      : numericOrNull(pkg.exchange_rate);
+    const margin = game
+      ? numericOrNull(game.profit_margin)
+      : numericOrNull(pkg.profit_margin);
+    const cost =
+      supplierPrice !== null && rate !== null
+        ? supplierCostBdt(supplierPrice, rate)
+        : null;
+    const suggested =
+      supplierPrice !== null && rate !== null && margin !== null
+        ? suggestedSellingPrice(supplierPrice, rate, margin)
+        : null;
+    const selling = numericOrNull(pkg.selling_price) ?? 0;
+    return {
+      ...pkg,
+      supplier_price: supplierPrice,
+      exchange_rate: numericOrNull(pkg.exchange_rate),
+      profit_margin: numericOrNull(pkg.profit_margin),
+      selling_price: selling,
+      supplier_cost_bdt: cost,
+      suggested_selling_price: suggested,
+      expected_profit_bdt:
+        cost !== null && selling > 0 ? round2(selling - cost) : null,
+      effective_margin_pct:
+        cost !== null && cost > 0 && selling > 0
+          ? round2(((selling - cost) / cost) * 100)
+          : null,
+      can_auto_calculate:
+        supplierPrice !== null && rate !== null && margin !== null,
+    };
+  }
+
+  /* ------------------------------------------------------------------ games */
+
+  async listGames() {
+    const [gamesRes, packagesRes, suppliersRes] = await Promise.all([
+      this.supabase.client
+        .from('games')
+        .select('*')
+        .order('display_order', { ascending: true })
+        .order('name', { ascending: true }),
+      this.supabase.client
+        .from('packages')
+        .select(
+          'id, game_id, is_active, is_published, selling_price, pricing_mode, supplier_available, supplier_id, supplier_product_key, supplier_synced_at, display_order',
+        ),
+      this.supabase.client.from('suppliers').select('*'),
+    ]);
+    if (gamesRes.error) this.fail('List pricing games', gamesRes.error);
+    if (packagesRes.error) this.fail('List pricing packages', packagesRes.error);
+    if (suppliersRes.error) this.fail('List suppliers', suppliersRes.error);
+
+    const supplierMap = new Map<string, any>(
+      (suppliersRes.data ?? []).map((s: any) => [s.id, s]),
+    );
+    const stats = new Map<string, Record<string, number>>();
+    for (const pkg of (packagesRes.data ?? []) as any[]) {
+      const current = stats.get(pkg.game_id) ?? {
+        total: 0,
+        live: 0,
+        active: 0,
+        unavailable: 0,
+        unconfigured: 0,
+        auto: 0,
+        manual: 0,
+        supplier_linked: 0,
+      };
+      current.total += 1;
+      const selling = numericOrNull(pkg.selling_price) ?? 0;
+      const available = pkg.supplier_available !== false;
+      const live =
+        pkg.is_active === true &&
+        pkg.is_published !== false &&
+        available &&
+        selling > 0;
+      if (live) current.live += 1;
+      if (pkg.is_active === true) current.active += 1;
+      if (!available) current.unavailable += 1;
+      if (selling <= 0) current.unconfigured += 1;
+      if ((pkg.pricing_mode ?? 'AUTO') === 'AUTO') current.auto += 1;
+      else current.manual += 1;
+      if (pkg.supplier_product_key) current.supplier_linked += 1;
+      stats.set(pkg.game_id, current);
+    }
+
+    const defaultStats = () => ({
+      total: 0,
+      live: 0,
+      active: 0,
+      unavailable: 0,
+      unconfigured: 0,
+      auto: 0,
+      manual: 0,
+      supplier_linked: 0,
+    });
+
+    const supplier = supplierMap.get(
+      (suppliersRes.data ?? []).find((s: any) => s.slug === SUPPLIER_SLUG)?.id,
+    );
+    const data = ((gamesRes.data ?? []) as any[]).map((game) => {
+      const gameStats = stats.get(game.id) ?? defaultStats();
+      // Packages are only live on the storefront when the game itself is
+      // enabled and published.
+      const storefrontOpen =
+        game.is_active === true && game.is_published === true;
+      return {
+        ...game,
+        exchange_rate: numericOrNull(game.exchange_rate),
+        profit_margin: numericOrNull(game.profit_margin),
+        supplier: game.supplier_id
+          ? this.supplierInfo(supplierMap.get(game.supplier_id))
+          : null,
+        stats: storefrontOpen ? gameStats : { ...gameStats, live: 0 },
+      };
+    });
+
+    return {
+      data,
+      supplier: this.supplierInfo(supplier),
+    };
+  }
+
+  async getGamePricing(gameId: string) {
+    const game = await this.fetchGameRow(gameId);
+    const { data: packages, error } = await this.supabase.client
+      .from('packages')
+      .select('*')
+      .eq('game_id', gameId)
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: true });
+    if (error) this.fail('Load game packages', error);
+
+    const supplier = game.supplier_id
+      ? await this.supabase.client
+          .from('suppliers')
+          .select('*')
+          .eq('id', game.supplier_id)
+          .maybeSingle()
+          .then((res: any) => res.data ?? null)
+      : null;
+    const rechargeSupplier = await this.getSupplierBySlug().catch(() => null);
+
+    return {
+      game: {
+        ...game,
+        exchange_rate: numericOrNull(game.exchange_rate),
+        profit_margin: numericOrNull(game.profit_margin),
+        supplier: this.supplierInfo(supplier),
+      },
+      packages: ((packages ?? []) as any[]).map((pkg) =>
+        this.decoratePackage(pkg, game),
+      ),
+      supplier: this.supplierInfo(rechargeSupplier),
+    };
+  }
+
+  async updateGameSettings(
+    gameId: string,
+    dto: UpdatePricingSettingsDto,
+    actor?: PricingActor | null,
+  ) {
+    const game = await this.fetchGameRow(gameId);
+    const now = new Date().toISOString();
+    const updates: Record<string, unknown> = {};
+    const oldValues: Record<string, unknown> = {};
+    const newValues: Record<string, unknown> = {};
+
+    const track = (field: string, value: unknown) => {
+      updates[field] = value;
+      oldValues[field] = game[field] ?? null;
+      newValues[field] = value;
+    };
+
+    if (dto.supplierId !== undefined) {
+      if (dto.supplierId === null) {
+        track('supplier_id', null);
+      } else {
+        const { data: supplier, error } = await this.supabase.client
+          .from('suppliers')
+          .select('id')
+          .eq('id', dto.supplierId)
+          .maybeSingle();
+        if (error) this.fail('Validate supplier', error);
+        if (!supplier) throw new BadRequestException('Supplier not found');
+        track('supplier_id', dto.supplierId);
+      }
+    }
+
+    if (dto.supplierGameSlug !== undefined) {
+      const slug = dto.supplierGameSlug
+        ? dto.supplierGameSlug.trim().toLowerCase()
+        : null;
+      track('supplier_game_slug', slug || null);
+    }
+
+    if (dto.exchangeRate !== undefined) {
+      if (dto.exchangeRate === null) {
+        track('exchange_rate', null);
+      } else {
+        const rate = Number(dto.exchangeRate);
+        if (!Number.isFinite(rate) || rate <= 0 || rate > 1_000_000) {
+          throw new BadRequestException(
+            'Exchange rate must be greater than 0 and at most 1,000,000.',
+          );
+        }
+        track('exchange_rate', rate);
+      }
+    }
+
+    if (dto.profitMargin !== undefined) {
+      if (dto.profitMargin === null) {
+        track('profit_margin', null);
+      } else {
+        const margin = Number(dto.profitMargin);
+        if (!Number.isFinite(margin) || margin < 0 || margin > 1000) {
+          throw new BadRequestException(
+            'Profit margin must be between 0 and 1000 percent.',
+          );
+        }
+        track('profit_margin', margin);
+      }
+    }
+
+    if (dto.pricingMode !== undefined && dto.pricingMode !== null) {
+      track('pricing_mode', dto.pricingMode);
+    }
+    if (dto.isPublished !== undefined) {
+      track('is_published', dto.isPublished);
+    }
+    if (dto.isActive !== undefined) {
+      track('is_active', dto.isActive);
+    }
+
+    if (Object.keys(updates).length === 0) {
+      throw new BadRequestException('No fields provided to update');
+    }
+    updates.updated_at = now;
+
+    const { data: updatedGame, error } = await this.supabase.client
+      .from('games')
+      .update(updates)
+      .eq('id', gameId)
+      .select('*')
+      .maybeSingle();
+    if (error) this.fail('Update game pricing settings', error);
+    if (!updatedGame) throw new NotFoundException('Game not found');
+
+    const pricingInputsChanged =
+      updates.exchange_rate !== undefined ||
+      updates.profit_margin !== undefined ||
+      updates.pricing_mode !== undefined;
+
+    let recalculated = 0;
+    if (pricingInputsChanged) {
+      recalculated = await this.recalculateAutoPackagesForGame(
+        updatedGame,
+        actor,
+      );
+    }
+
+    const publishedChanged =
+      updates.is_published !== undefined &&
+      Boolean(game.is_published) !== Boolean(updatedGame.is_published);
+    const activeChanged =
+      updates.is_active !== undefined &&
+      Boolean(game.is_active) !== Boolean(updatedGame.is_active);
+    let action = 'game_settings_updated';
+    if (publishedChanged) {
+      action = updatedGame.is_published ? 'game_published' : 'game_unpublished';
+    } else if (activeChanged) {
+      action = updatedGame.is_active ? 'game_activated' : 'game_deactivated';
+    } else if (pricingInputsChanged) {
+      action = 'game_pricing_settings_updated';
+    }
+
+    await this.logHistory({
+      gameId,
+      supplierId: updatedGame.supplier_id ?? null,
+      action,
+      source: 'admin',
+      actorId: this.actorId(actor),
+      oldValues,
+      newValues,
+      metadata: {
+        gameName: updatedGame.name,
+        gameSlug: updatedGame.slug,
+        autoPackagesRecalculated: recalculated,
+      },
+    });
+
+    return this.getGamePricing(gameId);
+  }
+
+  /**
+   * Recalculates only AUTO packages. MANUAL selling prices are never touched;
+   * manual packages only get their BDT supplier-cost snapshot refreshed.
+   */
+  private async recalculateAutoPackagesForGame(
+    game: any,
+    actor?: PricingActor | null,
+  ): Promise<number> {
+    const { data: packages, error } = await this.supabase.client
+      .from('packages')
+      .select('*')
+      .eq('game_id', game.id);
+    if (error) this.fail('Load packages for recalculation', error);
+
+    const rate = numericOrNull(game.exchange_rate);
+    const margin = numericOrNull(game.profit_margin);
+    const now = new Date().toISOString();
+    let recalculated = 0;
+
+    for (const pkg of (packages ?? []) as any[]) {
+      const supplierPrice = numericOrNull(pkg.supplier_price);
+      if (supplierPrice === null) continue;
+      const mode: PricingMode = (pkg.pricing_mode ?? 'AUTO') === 'MANUAL' ? 'MANUAL' : 'AUTO';
+      const oldSelling = numericOrNull(pkg.selling_price) ?? 0;
+      const oldPrice = numericOrNull(pkg.price) ?? 0;
+      const update: Record<string, unknown> = {
+        exchange_rate: rate,
+        profit_margin: margin,
+        updated_at: now,
+      };
+      const cost = rate !== null ? supplierCostBdt(supplierPrice, rate) : null;
+      if (cost !== null) update.price = cost;
+
+      let newSelling = oldSelling;
+      if (mode === 'AUTO' && cost !== null && margin !== null) {
+        newSelling = suggestedSellingPrice(supplierPrice, rate!, margin);
+        update.selling_price = newSelling;
+        recalculated += 1;
+      }
+
+      const changed =
+        !nearlyEqual(oldSelling, newSelling) ||
+        (cost !== null && !nearlyEqual(oldPrice, cost)) ||
+        !nearlyEqual(numericOrNull(pkg.exchange_rate), rate) ||
+        !nearlyEqual(numericOrNull(pkg.profit_margin), margin);
+      if (!changed) continue;
+
+      const { error: updateError } = await this.supabase.client
+        .from('packages')
+        .update(update)
+        .eq('id', pkg.id);
+      if (updateError) this.fail('Recalculate package pricing', updateError);
+
+      if (mode === 'AUTO' && !nearlyEqual(oldSelling, newSelling)) {
+        await this.logHistory({
+          gameId: game.id,
+          packageId: pkg.id,
+          supplierId: pkg.supplier_id ?? null,
+          action: 'auto_price_recalculated',
+          source: 'admin',
+          actorId: this.actorId(actor),
+          oldValues: { sellingPrice: oldSelling, price: oldPrice },
+          newValues: { sellingPrice: newSelling, price: cost ?? oldPrice },
+          metadata: {
+            packageName: pkg.name,
+            supplierProductKey: pkg.supplier_product_key ?? null,
+            exchangeRate: rate,
+            profitMargin: margin,
+            supplierPrice,
+            reason: 'game_pricing_settings_updated',
+          },
+        });
+      }
+    }
+    return recalculated;
+  }
+
+  async updatePackagePricing(
+    packageId: string,
+    dto: UpdatePackagePricingDto,
+    actor?: PricingActor | null,
+  ) {
+    const { data: pkg, error } = await this.supabase.client
+      .from('packages')
+      .select('*')
+      .eq('id', packageId)
+      .maybeSingle();
+    if (error) this.fail('Fetch package', error);
+    if (!pkg) throw new NotFoundException('Package not found');
+
+    const game = await this.fetchGameRow(pkg.game_id);
+    const updates: Record<string, unknown> = {};
+    const hasSellingPrice =
+      dto.sellingPrice !== undefined && dto.sellingPrice !== null;
+    if (
+      (dto.pricingMode === undefined || dto.pricingMode === null) &&
+      !hasSellingPrice &&
+      dto.isActive === undefined &&
+      dto.isPublished === undefined
+    ) {
+      throw new BadRequestException('No fields provided to update');
+    }
+
+    let targetMode: PricingMode = (
+      dto.pricingMode ??
+      pkg.pricing_mode ??
+      'AUTO'
+    ) as PricingMode;
+    if (targetMode !== 'AUTO' && targetMode !== 'MANUAL') targetMode = 'AUTO';
+
+    const rate = numericOrNull(game.exchange_rate);
+    const margin = numericOrNull(game.profit_margin);
+    const supplierPrice = numericOrNull(pkg.supplier_price);
+    let resultingSelling = numericOrNull(pkg.selling_price) ?? 0;
+
+    updates.pricing_mode = targetMode;
+    if (supplierPrice !== null) {
+      updates.exchange_rate = rate;
+      updates.profit_margin = margin;
+      if (rate !== null) {
+        updates.price = supplierCostBdt(supplierPrice, rate);
+      }
+    }
+
+    if (targetMode === 'AUTO') {
+      if (supplierPrice === null) {
+        throw new BadRequestException(
+          'Auto Calculate requires a supplier product with a supplier price. Use Manual Override instead.',
+        );
+      }
+      if (rate === null || margin === null) {
+        throw new BadRequestException(
+          'Set the game exchange rate and profit margin before using Auto Calculate.',
+        );
+      }
+      if (supplierPrice < 0) {
+        throw new BadRequestException('Supplier price is invalid.');
+      }
+      const cost = supplierCostBdt(supplierPrice, rate);
+      const selling = suggestedSellingPrice(supplierPrice, rate, margin);
+      if (!Number.isFinite(selling) || selling < 0 || selling > MAX_PRICE) {
+        throw new BadRequestException('Calculated selling price is out of range.');
+      }
+      updates.price = cost;
+      updates.selling_price = selling;
+      resultingSelling = selling;
+    } else {
+      if (hasSellingPrice) {
+        const selling = Number(dto.sellingPrice);
+        if (!Number.isFinite(selling) || selling < 0 || selling > MAX_PRICE) {
+          throw new BadRequestException(
+            `Selling price must be between 0 and ${MAX_PRICE.toLocaleString()} BDT.`,
+          );
+        }
+        updates.selling_price = round2(selling);
+        resultingSelling = round2(selling);
+      }
+    }
+
+    if (dto.isActive !== undefined) {
+      if (dto.isActive) {
+        if (pkg.supplier_available === false) {
+          throw new BadRequestException(
+            'Cannot activate this package because the supplier product is currently unavailable.',
+          );
+        }
+        if (resultingSelling <= 0) {
+          throw new BadRequestException(
+            'Set a selling price greater than 0 before activating this package.',
+          );
+        }
+        updates.is_active = true;
+        updates.is_published = true;
+      } else {
+        updates.is_active = false;
+        updates.is_published = false;
+      }
+    } else if (dto.isPublished !== undefined) {
+      if (dto.isPublished && resultingSelling <= 0) {
+        throw new BadRequestException(
+          'Set a selling price greater than 0 before publishing this package.',
+        );
+      }
+      updates.is_published = dto.isPublished;
+    }
+
+    const now = new Date().toISOString();
+    updates.updated_at = now;
+
+    const { data: updated, error: updateError } = await this.supabase.client
+      .from('packages')
+      .update(updates)
+      .eq('id', packageId)
+      .select('*')
+      .maybeSingle();
+    if (updateError) {
+      if ((updateError as any).code === '23505') {
+        throw new BadRequestException(
+          'Duplicate supplier product or package identifier.',
+        );
+      }
+      this.fail('Update package pricing', updateError);
+    }
+    if (!updated) throw new NotFoundException('Package not found');
+
+    const oldSelling = numericOrNull(pkg.selling_price) ?? 0;
+    const newSelling = numericOrNull(updated.selling_price) ?? 0;
+    const modeChanged = (pkg.pricing_mode ?? 'AUTO') !== updated.pricing_mode;
+    const sellingChanged = !nearlyEqual(oldSelling, newSelling);
+    const statusChanged =
+      Boolean(pkg.is_active) !== Boolean(updated.is_active) ||
+      Boolean(pkg.is_published) !== Boolean(updated.is_published);
+    let action = 'package_updated';
+    if (modeChanged) action = 'pricing_mode_changed';
+    else if (sellingChanged) {
+      action =
+        updated.pricing_mode === 'AUTO'
+          ? 'auto_price_recalculated'
+          : 'selling_price_updated';
+    } else if (statusChanged) {
+      action = updated.is_active
+        ? 'package_activated'
+        : 'package_deactivated';
+    }
+
+    await this.logHistory({
+      gameId: updated.game_id,
+      packageId: updated.id,
+      supplierId: updated.supplier_id ?? null,
+      action,
+      source: 'admin',
+      actorId: this.actorId(actor),
+      oldValues: {
+        sellingPrice: oldSelling,
+        price: numericOrNull(pkg.price) ?? 0,
+        pricingMode: pkg.pricing_mode ?? 'AUTO',
+        isActive: Boolean(pkg.is_active),
+        isPublished: Boolean(pkg.is_published),
+        exchangeRate: numericOrNull(pkg.exchange_rate),
+        profitMargin: numericOrNull(pkg.profit_margin),
+      },
+      newValues: {
+        sellingPrice: newSelling,
+        price: numericOrNull(updated.price) ?? 0,
+        pricingMode: updated.pricing_mode,
+        isActive: Boolean(updated.is_active),
+        isPublished: Boolean(updated.is_published),
+        exchangeRate: numericOrNull(updated.exchange_rate),
+        profitMargin: numericOrNull(updated.profit_margin),
+      },
+      metadata: {
+        packageName: updated.name,
+        supplierPrice: numericOrNull(updated.supplier_price),
+        supplierProductKey: updated.supplier_product_key ?? null,
+      },
+    });
+
+    return this.decoratePackage(updated, game);
+  }
+
+  /* --------------------------------------------------------- supplier sync */
+
+  private normalizeProducts(
+    category: RechargeGamesCategory,
+    errors: string[],
+  ): NormalizedProduct[] {
+    const out: NormalizedProduct[] = [];
+    const seenInCategory = new Set<string>();
+    const groups: RechargeGamesGroup[] =
+      Array.isArray(category.groups) && category.groups.length > 0
+        ? category.groups
+        : [{ slug: null as any, products: category.products ?? [] }];
+
+    for (const group of groups) {
+      const products = Array.isArray(group?.products) ? group.products : [];
+      const region =
+        [group?.slug, group?.region, group?.name]
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .find(Boolean) ?? null;
+
+      for (const product of products as RechargeGamesProduct[]) {
+        if (!product || typeof product !== 'object') continue;
+        const name = String(product.name ?? '').trim();
+        const key = String(
+          product.product_key ?? product.key ?? '',
+        ).trim();
+        if (!name || !key) {
+          errors.push(
+            `Skipped supplier product without name/product_key in ${category.slug}`,
+          );
+          continue;
+        }
+        if (seenInCategory.has(key)) continue;
+        const price = Number(product.price);
+        if (!Number.isFinite(price) || price < 0) {
+          errors.push(`Skipped ${key}: invalid supplier price`);
+          continue;
+        }
+        seenInCategory.add(key);
+        const productId = String(
+          product.id ?? product.product_id ?? product.sku ?? key,
+        ).trim();
+        out.push({
+          key,
+          id: productId || key,
+          name,
+          price,
+          region,
+          outOfStock: Boolean(product.out_of_stock ?? product.outOfStock),
+          delivery:
+            typeof product.delivery === 'string' ? product.delivery : null,
+        });
+      }
+    }
+    return out;
+  }
+
+  private async syncCategory(
+    game: any | null,
+    category: RechargeGamesCategory,
+    currency: string,
+    supplier: any,
+    actor: PricingActor | null | undefined,
+    summary: SyncSummary,
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    let localGame = game;
+
+    if (!localGame) {
+      const slug = String(category.slug)
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '');
+      if (!slug) {
+        summary.errors.push(`Skipped category with invalid slug: ${category.slug}`);
+        return;
+      }
+      const inputs = Array.isArray(category.inputs) ? category.inputs : [];
+      const hasServerInput = inputs.some((i: any) => i?.name === 'server_id');
+      const { data: created, error } = await this.supabase.client
+        .from('games')
+        .insert({
+          name: (category.name || slug).slice(0, 100),
+          slug,
+          description: null,
+          image_url: null,
+          is_active: true,
+          is_published: false,
+          display_order: 0,
+          requires_uid: true,
+          requires_server_id: hasServerInput,
+          supplier_id: supplier.id,
+          supplier_game_slug: category.slug,
+          supplier_game_id: null,
+          pricing_mode: 'AUTO',
+          updated_at: now,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        // A concurrent sync may have inserted the same slug; try once to fetch it.
+        if ((error as any).code === '23505') {
+          const { data: existing } = await this.supabase.client
+            .from('games')
+            .select('*')
+            .eq('slug', slug)
+            .maybeSingle();
+          if (existing) {
+            localGame = existing;
+          } else {
+            summary.errors.push(`Could not import game ${slug}: ${error.message}`);
+            return;
+          }
+        } else {
+          summary.errors.push(`Could not import game ${slug}: ${error.message}`);
+          this.logger.warn(`Import game ${slug} failed: ${error.message}`);
+          return;
+        }
+      } else {
+        localGame = created;
+        summary.gamesCreated += 1;
+        await this.logHistory({
+          gameId: created.id,
+          supplierId: supplier.id,
+          action: 'game_imported',
+          source: 'supplier_sync',
+          actorId: this.actorId(actor),
+          newValues: {
+            name: created.name,
+            slug: created.slug,
+            supplierGameSlug: category.slug,
+            isPublished: false,
+          },
+          metadata: { supplier: supplier.slug, kind: category.kind ?? null },
+        });
+      }
+    }
+
+    if (!localGame) return;
+    summary.gamesProcessed += 1;
+
+    if (
+      localGame.supplier_id !== supplier.id ||
+      localGame.supplier_game_slug !== category.slug
+    ) {
+      const { error: linkError } = await this.supabase.client
+        .from('games')
+        .update({
+          supplier_id: supplier.id,
+          supplier_game_slug: category.slug,
+          updated_at: now,
+        })
+        .eq('id', localGame.id);
+      if (linkError) {
+        summary.errors.push(`Could not link game ${localGame.slug}: ${linkError.message}`);
+        return;
+      }
+      if (localGame.supplier_id !== supplier.id) summary.gamesLinked += 1;
+      localGame = {
+        ...localGame,
+        supplier_id: supplier.id,
+        supplier_game_slug: category.slug,
+      };
+    }
+
+    const rate = numericOrNull(localGame.exchange_rate);
+    const margin = numericOrNull(localGame.profit_margin);
+    const defaultMode: PricingMode =
+      localGame.pricing_mode === 'MANUAL' ? 'MANUAL' : 'AUTO';
+
+    const products = this.normalizeProducts(category, summary.errors);
+
+    const { data: existingPackages, error: packagesError } =
+      await this.supabase.client
+        .from('packages')
+        .select('*')
+        .eq('game_id', localGame.id);
+    if (packagesError) {
+      summary.errors.push(
+        `Could not load packages for ${localGame.slug}: ${packagesError.message}`,
+      );
+      return;
+    }
+
+    const byKey = new Map<string, any>();
+    const byIdentifier = new Map<string, any>();
+    let maxDisplayOrder = 0;
+    for (const pkg of (existingPackages ?? []) as any[]) {
+      if (pkg.supplier_product_key) byKey.set(pkg.supplier_product_key, pkg);
+      if (pkg.package_identifier) byIdentifier.set(pkg.package_identifier, pkg);
+      maxDisplayOrder = Math.max(maxDisplayOrder, Number(pkg.display_order) || 0);
+    }
+
+    const seenKeys = new Set<string>();
+    let nextDisplayOrder = maxDisplayOrder + 1;
+
+    for (const product of products) {
+      if (seenKeys.has(product.key)) continue;
+      seenKeys.add(product.key);
+      let existing = byKey.get(product.key) ?? byIdentifier.get(product.key);
+
+      const cost =
+        rate !== null ? supplierCostBdt(product.price, rate) : null;
+      const supplierAvailable = !product.outOfStock;
+
+      if (existing) {
+        const oldSupplierPrice = numericOrNull(existing.supplier_price);
+        const oldSelling = numericOrNull(existing.selling_price) ?? 0;
+        const oldCost = numericOrNull(existing.price) ?? 0;
+        const wasAvailable = existing.supplier_available !== false;
+        const mode: PricingMode =
+          (existing.pricing_mode ?? 'AUTO') === 'MANUAL' ? 'MANUAL' : 'AUTO';
+        const wasLinked =
+          existing.supplier_id === supplier.id && Boolean(existing.supplier_product_key);
+
+        const update: Record<string, unknown> = {
+          supplier_id: supplier.id,
+          supplier_product_id: product.id,
+          supplier_product_key: product.key,
+          supplier_price: product.price,
+          supplier_currency: currency,
+          supplier_available: supplierAvailable,
+          supplier_last_seen_at: now,
+          supplier_synced_at: now,
+          updated_at: now,
+        };
+        if (!existing.package_identifier) {
+          update.package_identifier = product.key;
+        }
+        if (!existing.region && product.region) {
+          update.region = product.region.slice(0, 100);
+        }
+        if (!existing.description && product.delivery) {
+          update.description = `Delivery: ${product.delivery}`;
+        }
+        if (rate !== null) {
+          update.exchange_rate = rate;
+          update.price = cost;
+        }
+        if (margin !== null) update.profit_margin = margin;
+
+        let newSelling = oldSelling;
+        if (mode === 'AUTO' && cost !== null && margin !== null && rate !== null) {
+          newSelling = suggestedSellingPrice(product.price, rate, margin);
+          update.selling_price = newSelling;
+          update.profit_margin = margin;
+          update.exchange_rate = rate;
+        }
+
+        const supplierPriceChanged =
+          oldSupplierPrice === null ||
+          !nearlyEqual(oldSupplierPrice, product.price);
+        const sellingChanged = !nearlyEqual(oldSelling, newSelling);
+        const availabilityChanged = wasAvailable !== supplierAvailable;
+        const changed =
+          !wasLinked ||
+          supplierPriceChanged ||
+          existing.supplier_product_id !== product.id ||
+          existing.supplier_product_key !== product.key ||
+          sellingChanged ||
+          availabilityChanged ||
+          (cost !== null && !nearlyEqual(oldCost, cost));
+
+        if (changed) {
+          const { error: updateError } = await this.supabase.client
+            .from('packages')
+            .update(update)
+            .eq('id', existing.id);
+          if (updateError) {
+            summary.errors.push(
+              `Could not update ${localGame.slug}/${product.name}: ${updateError.message}`,
+            );
+            continue;
+          }
+          summary.packagesUpdated += 1;
+          byKey.set(product.key, { ...existing, ...update });
+        } else {
+          // Keep last_seen/synced fresh without touching price columns.
+          await this.supabase.client
+            .from('packages')
+            .update({
+              supplier_last_seen_at: now,
+              supplier_synced_at: now,
+            })
+            .eq('id', existing.id);
+          summary.packagesUnchanged += 1;
+        }
+
+        if (supplierPriceChanged || !wasLinked) {
+          await this.logHistory({
+            gameId: localGame.id,
+            packageId: existing.id,
+            supplierId: supplier.id,
+            action: 'supplier_price_updated',
+            source: 'supplier_sync',
+            actorId: this.actorId(actor),
+            oldValues: {
+              supplierPrice: oldSupplierPrice,
+              price: oldCost,
+              sellingPrice: oldSelling,
+              supplierAvailable: wasAvailable,
+            },
+            newValues: {
+              supplierPrice: product.price,
+              supplierCurrency: currency,
+              price: cost ?? oldCost,
+              sellingPrice: newSelling,
+              supplierAvailable,
+            },
+            metadata: {
+              packageName: existing.name,
+              supplierProductKey: product.key,
+              pricingMode: mode,
+            },
+          });
+        }
+        if (sellingChanged && mode === 'AUTO') {
+          await this.logHistory({
+            gameId: localGame.id,
+            packageId: existing.id,
+            supplierId: supplier.id,
+            action: 'auto_price_recalculated',
+            source: 'supplier_sync',
+            actorId: this.actorId(actor),
+            oldValues: { sellingPrice: oldSelling },
+            newValues: { sellingPrice: newSelling },
+            metadata: {
+              packageName: existing.name,
+              supplierProductKey: product.key,
+              supplierPrice: product.price,
+              exchangeRate: rate,
+              profitMargin: margin,
+              reason: 'supplier_catalog_sync',
+            },
+          });
+        }
+        if (availabilityChanged) {
+          await this.logHistory({
+            gameId: localGame.id,
+            packageId: existing.id,
+            supplierId: supplier.id,
+            action: supplierAvailable
+              ? 'package_available_again'
+              : 'package_out_of_stock',
+            source: 'supplier_sync',
+            actorId: this.actorId(actor),
+            oldValues: { supplierAvailable: wasAvailable },
+            newValues: { supplierAvailable },
+            metadata: {
+              packageName: existing.name,
+              supplierProductKey: product.key,
+            },
+          });
+        }
+      } else {
+        // Newly discovered supplier package — never auto-publish or auto-activate.
+        const mode: PricingMode = defaultMode;
+        const selling =
+          mode === 'AUTO' && cost !== null && margin !== null && rate !== null
+            ? suggestedSellingPrice(product.price, rate, margin)
+            : 0;
+        const insert = {
+          game_id: localGame.id,
+          name: product.name.slice(0, 120),
+          description: product.delivery ? `Delivery: ${product.delivery}` : null,
+          price: cost ?? 0,
+          selling_price: selling,
+          currency: 'BDT',
+          region: product.region ? product.region.slice(0, 100) : null,
+          package_identifier: product.key,
+          is_active: false,
+          is_published: false,
+          display_order: nextDisplayOrder++,
+          supplier_id: supplier.id,
+          supplier_product_id: product.id,
+          supplier_product_key: product.key,
+          supplier_price: product.price,
+          supplier_currency: currency,
+          exchange_rate: rate,
+          profit_margin: margin,
+          pricing_mode: mode,
+          supplier_available: supplierAvailable,
+          supplier_last_seen_at: now,
+          supplier_synced_at: now,
+          updated_at: now,
+        };
+        const { data: created, error: insertError } = await this.supabase.client
+          .from('packages')
+          .insert(insert)
+          .select('*')
+          .single();
+        if (insertError || !created) {
+          summary.errors.push(
+            `Could not add ${localGame.slug}/${product.name}: ${insertError?.message ?? 'unknown error'}`,
+          );
+          continue;
+        }
+        summary.packagesCreated += 1;
+        byKey.set(product.key, created);
+        await this.logHistory({
+          gameId: localGame.id,
+          packageId: created.id,
+          supplierId: supplier.id,
+          action: 'package_discovered',
+          source: 'supplier_sync',
+          actorId: this.actorId(actor),
+          newValues: {
+            name: created.name,
+            supplierPrice: product.price,
+            supplierCurrency: currency,
+            price: cost,
+            sellingPrice: selling,
+            pricingMode: mode,
+            supplierAvailable,
+            isActive: false,
+            isPublished: false,
+          },
+          metadata: {
+            supplierProductKey: product.key,
+            region: product.region,
+            outOfStock: product.outOfStock,
+          },
+        });
+      }
+    }
+
+    // Products previously synced for this game but absent from the latest
+    // catalog are discontinued. We only flag availability; manual prices and
+    // activation flags are left intact.
+    for (const pkg of (existingPackages ?? []) as any[]) {
+      if (
+        pkg.supplier_id !== supplier.id ||
+        !pkg.supplier_product_key ||
+        seenKeys.has(pkg.supplier_product_key)
+      ) {
+        continue;
+      }
+      if (pkg.supplier_available === false) continue;
+      const { error: discontinueError } = await this.supabase.client
+        .from('packages')
+        .update({
+          supplier_available: false,
+          supplier_synced_at: now,
+          updated_at: now,
+        })
+        .eq('id', pkg.id);
+      if (discontinueError) {
+        summary.errors.push(
+          `Could not mark ${pkg.name} discontinued: ${discontinueError.message}`,
+        );
+        continue;
+      }
+      summary.packagesDiscontinued += 1;
+      await this.logHistory({
+        gameId: localGame.id,
+        packageId: pkg.id,
+        supplierId: supplier.id,
+        action: 'package_discontinued',
+        source: 'supplier_sync',
+        actorId: this.actorId(actor),
+        oldValues: { supplierAvailable: true },
+        newValues: { supplierAvailable: false },
+        metadata: {
+          packageName: pkg.name,
+          supplierProductKey: pkg.supplier_product_key,
+        },
+      });
+    }
+
+    summary.packagesOutOfStock += products.filter((p) => p.outOfStock).length;
+    await this.supabase.client
+      .from('games')
+      .update({ supplier_synced_at: now })
+      .eq('id', localGame.id);
+  }
+
+  async syncSupplier(dto: SyncSupplierDto, actor?: PricingActor | null) {
+    if (!this.recharge.isConfigured()) {
+      throw new BadRequestException(
+        'RechargeGames API key is not configured on the server. Add RECHARGEGAME_API_KEY to the server environment before syncing.',
+      );
+    }
+    const supplier = await this.getSupplierBySlug();
+    const summary: SyncSummary = {
+      supplier: supplier.slug,
+      gamesProcessed: 0,
+      gamesCreated: 0,
+      gamesLinked: 0,
+      packagesCreated: 0,
+      packagesUpdated: 0,
+      packagesUnchanged: 0,
+      packagesDiscontinued: 0,
+      packagesOutOfStock: 0,
+      errors: [],
+    };
+
+    try {
+      if (dto.gameId) {
+        const game = await this.fetchGameRow(dto.gameId);
+        const supplierSlug = game.supplier_game_slug || game.slug;
+        const catalog = await this.recharge.fetchGame(supplierSlug, true);
+        const category =
+          catalog.categories.find((c) => c.slug === supplierSlug) ??
+          catalog.categories[0];
+        if (!category) {
+          throw new BadRequestException(
+            `Supplier catalog has no products for "${supplierSlug}".`,
+          );
+        }
+        await this.syncCategory(
+          game,
+          category,
+          catalog.currency,
+          supplier,
+          actor,
+          summary,
+        );
+      } else if (dto.slug) {
+        const slug = dto.slug.toLowerCase();
+        let { data: localGame, error: localError } = await this.supabase.client
+          .from('games')
+          .select('*')
+          .eq('slug', slug)
+          .maybeSingle();
+        if (localError) this.fail('Fetch game for sync', localError);
+        if (!localGame) {
+          const alt = await this.supabase.client
+            .from('games')
+            .select('*')
+            .eq('supplier_game_slug', slug)
+            .maybeSingle();
+          if (alt.error) this.fail('Fetch supplier-linked game', alt.error);
+          localGame = alt.data ?? null;
+        }
+        if (localGame) {
+          const supplierSlug = localGame.supplier_game_slug || localGame.slug;
+          const catalog = await this.recharge.fetchGame(supplierSlug, true);
+          const category =
+            catalog.categories.find((c) => c.slug === supplierSlug) ??
+            catalog.categories[0];
+          if (!category) {
+            throw new BadRequestException(
+              `Supplier catalog has no products for "${supplierSlug}".`,
+            );
+          }
+          await this.syncCategory(
+            localGame,
+            category,
+            catalog.currency,
+            supplier,
+            actor,
+            summary,
+          );
+        } else {
+          const catalog = await this.recharge.fetchGame(slug, true);
+          const category =
+            catalog.categories.find((c) => c.slug === slug) ??
+            catalog.categories[0];
+          if (!category) {
+            throw new NotFoundException(
+              `No local game or supplier catalog entry found for "${slug}".`,
+            );
+          }
+          await this.syncCategory(
+            null,
+            category,
+            catalog.currency,
+            supplier,
+            actor,
+            summary,
+          );
+        }
+      } else {
+        const catalog = await this.recharge.fetchCatalog(true);
+        const { data: games, error: gamesError } = await this.supabase.client
+          .from('games')
+          .select('*');
+        if (gamesError) this.fail('Load games for sync', gamesError);
+        const gameList = (games ?? []) as any[];
+        for (const category of catalog.categories) {
+          const localGame =
+            gameList.find(
+              (g) =>
+                (g.supplier_id === supplier.id &&
+                  g.supplier_game_slug === category.slug) ||
+                g.slug === category.slug,
+            ) ?? null;
+          await this.syncCategory(
+            localGame,
+            category,
+            catalog.currency,
+            supplier,
+            actor,
+            summary,
+          );
+        }
+      }
+    } catch (error) {
+      if (error instanceof RechargeGamesApiError) {
+        throw new BadRequestException(
+          `RechargeGames sync failed: ${error.message}`,
+        );
+      }
+      throw error;
+    }
+
+    await this.logHistory({
+      supplierId: supplier.id,
+      action: 'supplier_sync_completed',
+      source: 'supplier_sync',
+      actorId: this.actorId(actor),
+      newValues: summary as unknown as Record<string, unknown>,
+      metadata: {
+        gameId: dto.gameId ?? null,
+        slug: dto.slug ?? null,
+      },
+    });
+
+    return summary;
+  }
+
+  async getSupplierOverview() {
+    const supplier = await this.getSupplierBySlug();
+    const [gamesRes, packagesRes] = await Promise.all([
+      this.supabase.client
+        .from('games')
+        .select('*')
+        .order('display_order', { ascending: true })
+        .order('name', { ascending: true }),
+      this.supabase.client
+        .from('packages')
+        .select(
+          'id, game_id, supplier_id, supplier_available, supplier_product_key, pricing_mode, is_active, is_published, selling_price, display_order',
+        ),
+    ]);
+    if (gamesRes.error) this.fail('Load supplier overview games', gamesRes.error);
+    if (packagesRes.error) this.fail('Load supplier overview packages', packagesRes.error);
+
+    const stats = new Map<string, Record<string, number>>();
+    for (const pkg of (packagesRes.data ?? []) as any[]) {
+      if (pkg.supplier_id !== supplier.id) continue;
+      const cur = stats.get(pkg.game_id) ?? {
+        total: 0,
+        discovered: 0,
+        active: 0,
+        unavailable: 0,
+      };
+      cur.total += 1;
+      if (!pkg.is_active) cur.discovered += 1;
+      if (pkg.is_active) cur.active += 1;
+      if (pkg.supplier_available === false) cur.unavailable += 1;
+      stats.set(pkg.game_id, cur);
+    }
+
+    return {
+      supplier: {
+        ...this.supplierInfo(supplier),
+        api_base_url: supplier.api_base_url || this.recharge.apiBaseUrl(),
+      },
+      games: ((gamesRes.data ?? []) as any[]).map((game) => ({
+        ...game,
+        exchange_rate: numericOrNull(game.exchange_rate),
+        profit_margin: numericOrNull(game.profit_margin),
+        linked: game.supplier_id === supplier.id,
+        stats: stats.get(game.id) ?? {
+          total: 0,
+          discovered: 0,
+          active: 0,
+          unavailable: 0,
+        },
+      })),
+    };
+  }
+
+  async previewSupplierCatalog(gameSlug?: string) {
+    this.recharge.assertConfigured();
+    if (
+      gameSlug &&
+      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(gameSlug.trim().toLowerCase())
+    ) {
+      throw new BadRequestException('Invalid supplier game slug');
+    }
+    try {
+      const catalog: RechargeGamesCatalog = gameSlug
+        ? await this.recharge.fetchGame(gameSlug.trim().toLowerCase(), true)
+        : await this.recharge.fetchIndex(true);
+      return {
+        gameSlug: gameSlug ? gameSlug.trim().toLowerCase() : null,
+        currency: catalog.currency,
+        categories: catalog.categories.map((cat) => {
+          const groups = (cat.groups ?? []).map((group) => ({
+            slug: group.slug ?? null,
+            name: group.name ?? group.slug ?? null,
+            products: (Array.isArray(group.products) ? group.products : [])
+              .map((product) => ({
+                name: typeof product.name === 'string' ? product.name : '',
+                productKey: String(
+                  product.product_key ?? product.key ?? product.id ?? '',
+                ),
+                price:
+                  Number.isFinite(Number(product.price))
+                    ? Number(product.price)
+                    : null,
+                region:
+                  typeof group.slug === 'string'
+                    ? group.slug
+                    : typeof group.region === 'string'
+                      ? group.region
+                      : null,
+                delivery:
+                  typeof product.delivery === 'string'
+                    ? product.delivery
+                    : null,
+                outOfStock: Boolean(product.out_of_stock ?? product.outOfStock),
+              }))
+              .filter((product) => product.name && product.productKey),
+          }));
+          return {
+            slug: cat.slug,
+            name: cat.name ?? cat.slug,
+            kind: cat.kind ?? null,
+            inputs: Array.isArray(cat.inputs) ? cat.inputs : [],
+            groups,
+            productCount:
+              typeof cat.productCount === 'number'
+                ? cat.productCount
+                : groups.reduce((sum, group) => sum + group.products.length, 0),
+          };
+        }),
+      };
+    } catch (error) {
+      if (error instanceof RechargeGamesApiError) {
+        throw new BadRequestException(
+          `RechargeGames catalog request failed: ${error.message}`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  /** Safe connection check for the admin Supplier Catalog page. */
+  async checkSupplierHealth() {
+    const supplier = await this.getSupplierBySlug();
+    const base = {
+      supplier: {
+        ...this.supplierInfo(supplier),
+        api_base_url: supplier.api_base_url || this.recharge.apiBaseUrl(),
+      },
+      webhookUrlPath: '/webhooks/rechargegames',
+    };
+    if (!this.recharge.isConfigured()) {
+      return {
+        ...base,
+        ok: false,
+        configured: false,
+        error:
+          'RECHARGEGAME_API_KEY is not set on the server. Add it and redeploy the API.',
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      const [ping, balance] = await Promise.allSettled([
+        this.recharge.ping(),
+        this.recharge.getBalance(),
+      ]);
+      if (ping.status === 'rejected') {
+        const reason =
+          ping.reason instanceof Error ? ping.reason.message : String(ping.reason);
+        return { ...base, ok: false, configured: true, error: reason };
+      }
+      const balanceUsdt =
+        balance.status === 'fulfilled'
+          ? (balance.value?.balance_usdt ?? null)
+          : null;
+      return {
+        ...base,
+        ok: true,
+        configured: true,
+        latencyMs: Date.now() - startedAt,
+        balanceUsdt,
+        balanceError:
+          balance.status === 'rejected'
+            ? balance.reason instanceof Error
+              ? balance.reason.message
+              : String(balance.reason)
+            : null,
+      };
+    } catch (error) {
+      return {
+        ...base,
+        ok: false,
+        configured: true,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /* -------------------------------------------------------------- history */
+
+  async listHistory(query: PricingHistoryQueryDto) {
+    const limit = Math.min(
+      Math.max(Math.trunc(Number(query.limit) || 30), 1),
+      100,
+    );
+    const page = Math.max(Math.trunc(Number(query.page) || 1), 1);
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
+
+    const build = (withJoins: boolean) => {
+      let q = this.supabase.client
+        .from('pricing_history')
+        .select(
+          withJoins
+            ? '*, games(name, slug), packages(name), users(name, email)'
+            : '*',
+          { count: 'exact' },
+        )
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (query.gameId) q = q.eq('game_id', query.gameId);
+      if (query.packageId) q = q.eq('package_id', query.packageId);
+      if (query.action) q = q.eq('action', query.action);
+      if (query.source) q = q.eq('source', query.source);
+      if (query.from) q = q.gte('created_at', query.from);
+      if (query.to) q = q.lte('created_at', query.to);
+      return q;
+    };
+
+    let result: any = await build(true);
+    if (result.error) {
+      // Fall back to plain rows if PostgREST cannot resolve a relationship.
+      result = await build(false);
+    }
+    if (result.error) this.fail('List pricing history', result.error);
+
+    const total = result.count ?? 0;
+    return {
+      data: result.data ?? [],
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: total ? Math.ceil(total / limit) : 0,
+      },
+    };
+  }
+}

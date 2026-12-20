@@ -5,10 +5,12 @@ import {
   BadRequestException,
   InternalServerErrorException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 
 import { randomBytes } from 'node:crypto';
 import { SupabaseService } from '../supabase/supabase.service.js';
+import { SupplierOrdersService } from '../pricing/supplier-orders.service.js';
 import type { CreateOrderDto } from './dto/create-order.dto.js';
 import type { SubmitPaymentDto } from './dto/submit-payment.dto.js';
 import { resolveProduct } from './product-catalog.js';
@@ -72,6 +74,14 @@ interface ResolvedOrderProduct {
   packageName: string;
   price: number;
   costPrice: number | null;
+  supplierId?: string | null;
+  supplierProductId?: string | null;
+  supplierProductKey?: string | null;
+  supplierPrice?: number | null;
+  supplierCurrency?: string | null;
+  exchangeRate?: number | null;
+  profitMargin?: number | null;
+  pricingMode?: string | null;
 }
 
 interface AuditInput {
@@ -106,7 +116,10 @@ function parseNotes(notes: unknown): OrderNotes {
 export class OrderService {
   private readonly logger = new Logger(OrderService.name);
 
-  constructor(private readonly supabase: SupabaseService) {}
+  constructor(
+    private readonly supabase: SupabaseService,
+    @Optional() private readonly supplierOrders?: SupplierOrdersService,
+  ) {}
 
   private fail(action: string, error: unknown): never {
     const message =
@@ -143,18 +156,26 @@ export class OrderService {
       const { data, error } = await this.supabase.client
         .from('packages')
         .select(
-          'id, game_id, name, price, selling_price, is_active, games(id, name, is_active, requires_uid, requires_server_id)',
+          'id, game_id, name, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, is_active, is_published, requires_uid, requires_server_id)',
         )
         .eq('id', dto.packageId)
         .maybeSingle();
 
       if (error) this.fail('Fetch package', error);
-      if (!data || !data.is_active) {
+      if (
+        !data ||
+        !data.is_active ||
+        data.is_published === false ||
+        data.supplier_available === false
+      ) {
         throw new BadRequestException('Package is not available');
+      }
+      if (Number(data.selling_price) <= 0) {
+        throw new BadRequestException('Package price is not configured');
       }
 
       const game: any = data.games;
-      if (!game || game.is_active === false) {
+      if (!game || game.is_active === false || game.is_published === false) {
         throw new BadRequestException('Game is not available');
       }
       if (game.requires_uid && !dto.playerId?.trim()) {
@@ -172,6 +193,23 @@ export class OrderService {
         price: Number(data.selling_price),
         // Supplier cost comes from the package.
         costPrice: data.price === null ? null : Number(data.price),
+        supplierId: data.supplier_id ?? null,
+        supplierProductId: data.supplier_product_id ?? null,
+        supplierProductKey: data.supplier_product_key ?? null,
+        supplierPrice:
+          data.supplier_price === null || data.supplier_price === undefined
+            ? null
+            : Number(data.supplier_price),
+        supplierCurrency: data.supplier_currency ?? null,
+        exchangeRate:
+          data.exchange_rate === null || data.exchange_rate === undefined
+            ? null
+            : Number(data.exchange_rate),
+        profitMargin:
+          data.profit_margin === null || data.profit_margin === undefined
+            ? null
+            : Number(data.profit_margin),
+        pricingMode: data.pricing_mode ?? null,
       };
     }
 
@@ -209,6 +247,26 @@ export class OrderService {
     const totalCost =
       product.costPrice === null ? null : product.costPrice * quantity;
     const orderNumber = `SGS-${Date.now()}-${randomBytes(4).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    const pricingSnapshot = {
+      capturedAt: nowIso,
+      packageId: product.packageId,
+      packageName: product.packageName,
+      pricingMode: product.pricingMode ?? 'MANUAL',
+      sellingPrice: product.price,
+      supplierCostPrice: product.costPrice,
+      quantity,
+      totalAmount,
+      totalCost,
+      currency: 'BDT',
+      supplierId: product.supplierId ?? null,
+      supplierProductId: product.supplierProductId ?? null,
+      supplierProductKey: product.supplierProductKey ?? null,
+      supplierPrice: product.supplierPrice ?? null,
+      supplierCurrency: product.supplierCurrency ?? null,
+      exchangeRate: product.exchangeRate ?? null,
+      profitMargin: product.profitMargin ?? null,
+    };
 
     const { data, error } = await this.supabase.client
       .from('orders')
@@ -226,6 +284,9 @@ export class OrderService {
         sender_number: '',
         game_id: product.gameId,
         package_id: product.packageId,
+        supplier_id: product.supplierId ?? null,
+        supplier_product_key: product.supplierProductKey ?? null,
+        pricing_snapshot: pricingSnapshot,
         notes: JSON.stringify({
           gameId: product.gameId,
           gameName: product.gameName,
@@ -443,7 +504,7 @@ export class OrderService {
         ? this.supabase.client
             .from('packages')
             .select(
-              'id, name, price, selling_price, region, package_identifier',
+              'id, name, price, selling_price, region, package_identifier, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, pricing_mode, is_active, supplier_available',
             )
             .eq('id', order.package_id)
             .maybeSingle()
@@ -619,7 +680,39 @@ export class OrderService {
       metadata: { paymentMethod: data.payment_method, trxId: data.payment_id },
     });
 
-    return data;
+    // Automatic supplier top-up: only supplier-linked packages are submitted.
+    // Payment confirmation must succeed even if the supplier call fails; the
+    // failure is audited and the admin can retry from the order.
+    let latest: any = data;
+    let supplierResult: unknown = null;
+    if (
+      this.supplierOrders &&
+      data.supplier_product_key &&
+      data.supplier_id &&
+      data.status === 'confirmed'
+    ) {
+      try {
+        const result = await this.supplierOrders.submitForOrder(id, adminId);
+        supplierResult = result;
+        if (result && typeof result === 'object' && 'order' in result) {
+          const submittedOrder = (result as { order?: unknown }).order;
+          if (submittedOrder && typeof submittedOrder === 'object') {
+            latest = submittedOrder;
+          }
+        }
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Auto supplier submit failed for order ${data.order_number}: ${message}`,
+        );
+        supplierResult = { submitted: false, error: message };
+      }
+    }
+
+    return supplierResult
+      ? { ...latest, supplier_result: supplierResult }
+      : latest;
   }
 
   /** Admin rejects: trxId is fake/wrong/doesn't match the amount */

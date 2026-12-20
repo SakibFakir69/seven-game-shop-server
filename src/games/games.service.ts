@@ -13,6 +13,9 @@ import { CreateGameDto } from './dto/create-game.dto.js';
 import { UpdateGameDto } from './dto/update-game.dto.js';
 import { GameOrderItemDto } from './dto/reorder-games.dto.js';
 
+export const PUBLIC_GAME_FIELDS =
+  'id, name, slug, description, image_url, is_active, display_order, requires_uid, requires_server_id, created_at, updated_at';
+
 @Injectable()
 export class GamesService {
   private readonly logger = new Logger(GamesService.name);
@@ -35,6 +38,9 @@ export class GamesService {
       description: dto.description ?? null,
       image_url: dto.imageUrl ?? null,
       ...(dto.isActive !== undefined ? { is_active: dto.isActive } : {}),
+      // Admin-created games follow their active flag; supplier imports set
+      // is_published=false explicitly and never pass through this DTO.
+      is_published: dto.isActive ?? true,
       ...(dto.displayOrder !== undefined ? { display_order: dto.displayOrder } : {}),
       ...(dto.requiresUid !== undefined ? { requires_uid: dto.requiresUid } : {}),
       ...(dto.requiresServerId !== undefined
@@ -74,8 +80,9 @@ export class GamesService {
   async findActive() {
     const { data, error } = await this.supabase.client
       .from('games')
-      .select('*')
+      .select(PUBLIC_GAME_FIELDS)
       .eq('is_active', true)
+      .eq('is_published', true)
       .order('display_order', { ascending: true })
       .order('created_at', { ascending: true });
 
@@ -98,9 +105,10 @@ export class GamesService {
   async findBySlug(slug: string) {
     const { data: game, error } = await this.supabase.client
       .from('games')
-      .select('*')
+      .select(PUBLIC_GAME_FIELDS)
       .eq('slug', slug)
       .eq('is_active', true)
+      .eq('is_published', true)
       .maybeSingle();
 
     if (error) this.fail('Fetch game', error);
@@ -111,6 +119,9 @@ export class GamesService {
       .select(PUBLIC_PACKAGE_FIELDS)
       .eq('game_id', game.id)
       .eq('is_active', true)
+      .eq('is_published', true)
+      .eq('supplier_available', true)
+      .gt('selling_price', 0)
       .order('display_order', { ascending: true })
       .order('created_at', { ascending: true });
 

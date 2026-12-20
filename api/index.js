@@ -12,6 +12,7 @@ async function getExpressApp() {
   if (!appPromise) {
     appPromise = (async () => {
       const app = await NestFactory.create(AppModule, {
+        rawBody: true,
         logger: ['error', 'warn'],
       });
       configureApp(app);
