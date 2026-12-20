@@ -242,6 +242,7 @@ export class SupplierOrdersService {
     let response: RechargeGamesBatchResult;
     try {
       response = await this.recharge.createOrder(payload);
+
     } catch (error) {
       const message = this.supplierError(error);
       await this.audit({
@@ -383,13 +384,14 @@ export class SupplierOrdersService {
     ).size;
   }
 
-  private async applyFinalSupplierState(
+    private async applyFinalSupplierState(
     order: any,
     finalStatus: 'delivered' | 'failed',
     data: Partial<RechargeGamesOrder> | null | undefined,
     options: { actorId?: string | null; source?: string } = {},
   ): Promise<any> {
     const now = new Date().toISOString();
+
     const fromStatus = order.status;
 
     if (finalStatus === 'delivered') {
@@ -401,11 +403,21 @@ export class SupplierOrdersService {
         updated_at: now,
       };
       if (deliveryNote) update.supplier_delivery_note = deliveryNote;
-      if (order.status !== 'rejected') {
+
+      // Never upgrade a failed or rejected order automatically — those are
+      // terminal states reached deliberately (manual rejection) or already
+      // reported as failed by the supplier. A late/duplicate 'delivered'
+      // event for one of these is a conflict to flag, not auto-apply.
+      const canDeliver =
+        order.status === 'confirmed' ||
+        order.status === 'submitted' ||
+        order.status === 'pending';
+      if (canDeliver) {
         update.status = 'delivered';
         update.completed_at = order.completed_at ?? now;
         if (order.supplier_failure_reason) update.supplier_failure_reason = null;
       }
+
       const { data: updated, error } = await this.supabase.client
         .from('orders')
         .update(update)
@@ -416,6 +428,7 @@ export class SupplierOrdersService {
         this.logger.error(`Failed to mark order delivered: ${error.message}`);
         return order;
       }
+
       const changed =
         fromStatus !== updated?.status || order.supplier_status !== 'delivered';
       if (changed) {
@@ -434,6 +447,27 @@ export class SupplierOrdersService {
           },
         });
       }
+
+      if (!canDeliver && (fromStatus === 'failed' || fromStatus === 'rejected')) {
+        this.logger.warn(
+          `Order ${order.id}: received 'delivered' from supplier but order.status is already '${fromStatus}'. Not overwriting status; flagged for review.`,
+        );
+        await this.audit({
+          orderId: order.id,
+          action: 'supplier_order_delivered_conflict',
+          actorId: options.actorId ?? null,
+          actorRole: options.actorId ? 'admin' : 'system',
+          fromStatus,
+          toStatus: fromStatus,
+          metadata: {
+            supplierOrderId: data?.order_id ?? order.supplier_order_id,
+            deliveryNotePresent: Boolean(deliveryNote),
+            test: data?.test ?? false,
+            source: options.source ?? 'webhook',
+          },
+        });
+      }
+
       return updated ?? order;
     }
 
@@ -449,7 +483,10 @@ export class SupplierOrdersService {
       updated_at: now,
     };
     // Never downgrade a delivered or rejected order automatically.
-    const canFail = order.status === 'confirmed' || order.status === 'submitted' || order.status === 'failed';
+    const canFail =
+      order.status === 'confirmed' ||
+      order.status === 'submitted' ||
+      order.status === 'failed';
     if (canFail) update.status = 'failed';
 
     const { data: updated, error } = await this.supabase.client
@@ -462,6 +499,7 @@ export class SupplierOrdersService {
       this.logger.error(`Failed to mark order failed: ${error.message}`);
       return order;
     }
+
     const changed =
       order.supplier_status !== 'failed' ||
       (canFail && fromStatus !== 'failed');
@@ -480,6 +518,26 @@ export class SupplierOrdersService {
         },
       });
     }
+
+    if (!canFail && fromStatus === 'delivered') {
+      this.logger.warn(
+        `Order ${order.id}: received 'failed' from supplier but order.status is already 'delivered'. Not overwriting status; flagged for review.`,
+      );
+      await this.audit({
+        orderId: order.id,
+        action: 'supplier_order_failed_conflict',
+        actorId: options.actorId ?? null,
+        actorRole: options.actorId ? 'admin' : 'system',
+        fromStatus,
+        toStatus: fromStatus,
+        metadata: {
+          supplierOrderId: data?.order_id ?? order.supplier_order_id,
+          failureReason,
+          source: options.source ?? 'webhook',
+        },
+      });
+    }
+
     return updated ?? order;
   }
 
