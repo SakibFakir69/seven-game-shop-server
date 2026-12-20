@@ -14,6 +14,7 @@ import { AuthGuard } from '@nestjs/passport';
 
 import { SupportService } from './support.service.js';
 import { CreateTicketDto } from './dto/create-ticket.dto.js';
+import { SendMessageDto } from './dto/send-message.dto.js';
 import { TICKET_STATUSES } from './dto/reply-ticket.dto.js';
 
 class SupportQueryDto {
@@ -49,6 +50,25 @@ export class SupportController {
       page: query.page === undefined ? undefined : Number(query.page),
       limit: query.limit === undefined ? undefined : Number(query.limit),
     });
+  }
+
+  /** Chat thread for one of the customer's tickets. */
+  @Get(':id/messages')
+  listMessages(
+    @Req() req: any,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ) {
+    return this.support.listMessages(req.user.id, id);
+  }
+
+  /** Customer continues the conversation (reopens resolved/closed tickets). */
+  @Post(':id/messages')
+  sendMessage(
+    @Req() req: any,
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() dto: SendMessageDto,
+  ) {
+    return this.support.sendMessage(req.user.id, id, dto.body);
   }
 
   @Get(':id')

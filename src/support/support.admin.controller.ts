@@ -68,6 +68,12 @@ export class AdminSupportController {
     return this.support.get(id);
   }
 
+  /** Chat thread for a ticket (admin view). */
+  @Get(':id/messages')
+  listMessages(@Param('id', new ParseUUIDPipe()) id: string) {
+    return this.support.listMessagesAdmin(id);
+  }
+
   /** Reply to a ticket. Sets status to resolved unless explicitly provided. */
   @Post(':id/reply')
   reply(
