@@ -1,6 +1,5 @@
 import {
   IsInt,
-  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
@@ -11,23 +10,9 @@ import {
 } from 'class-validator';
 
 export class CreateOrderDto {
-  /** Preferred flow: authoritative package selected by ID. */
-  @IsOptional()
+  /** Price, game and availability always come from this package record. */
   @IsUUID()
-  packageId?: string;
-
-  /** Legacy/catalog flow (required when packageId is omitted). */
-  @IsOptional()
-  @IsString()
-  @MinLength(1)
-  @MaxLength(100)
-  gameId?: string;
-
-  @IsOptional()
-  @IsString()
-  @MinLength(1)
-  @MaxLength(100)
-  gameName?: string;
+  packageId!: string;
 
   @IsOptional()
   @IsString()
@@ -60,21 +45,4 @@ export class CreateOrderDto {
   @Min(1)
   @Max(50)
   quantity?: number;
-
-  @IsOptional()
-  @IsString()
-  @MinLength(1)
-  @MaxLength(100)
-  packageName?: string;
-
-  /**
-   * Kept optional for backwards compatibility with existing clients.
-   * The value is never trusted — the authoritative price is resolved from
-   * the package record or the server-side catalog.
-   */
-  @IsOptional()
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  @Max(1_000_000)
-  price?: number;
 }

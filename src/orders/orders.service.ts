@@ -13,7 +13,6 @@ import { SupabaseService } from '../supabase/supabase.service.js';
 import { SupplierOrdersService } from '../pricing/supplier-orders.service.js';
 import type { CreateOrderDto } from './dto/create-order.dto.js';
 import type { SubmitPaymentDto } from './dto/submit-payment.dto.js';
-import { resolveProduct } from './product-catalog.js';
 
 export const ORDER_STATUSES = [
   'pending',
@@ -34,6 +33,7 @@ export interface OrderListFilters {
   limit?: number;
   search?: string;
   paymentMethod?: string;
+  refundStatus?: string;
 }
 
 /** Customer-facing order row — explicit columns only (no cost/profit). */
@@ -55,6 +55,9 @@ export interface CustomerOrder {
   created_at: string;
   updated_at: string | null;
   completed_at: string | null;
+  refund_status: string;
+  refund_amount: number | null;
+  refunded_at: string | null;
 }
 
 export interface PaginatedOrders {
@@ -152,88 +155,67 @@ export class OrderService {
   private async resolveOrderProduct(
     dto: CreateOrderDto,
   ): Promise<ResolvedOrderProduct> {
-    if (dto.packageId) {
-      const { data, error } = await this.supabase.client
-        .from('packages')
-        .select(
-          'id, game_id, name, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, is_active, is_published, requires_uid, requires_server_id)',
-        )
-        .eq('id', dto.packageId)
-        .maybeSingle();
-
-      if (error) this.fail('Fetch package', error);
-      if (
-        !data ||
-        !data.is_active ||
-        data.is_published === false ||
-        data.supplier_available === false
-      ) {
-        throw new BadRequestException('Package is not available');
-      }
-      if (Number(data.selling_price) <= 0) {
-        throw new BadRequestException('Package price is not configured');
-      }
-
-      const game: any = data.games;
-      if (!game || game.is_active === false || game.is_published === false) {
-        throw new BadRequestException('Game is not available');
-      }
-      if (game.requires_uid && !dto.playerId?.trim()) {
-        throw new BadRequestException('Player UID is required for this game');
-      }
-      if (game.requires_server_id && !dto.serverId?.trim()) {
-        throw new BadRequestException('Server ID is required for this game');
-      }
-
-      return {
-        gameId: game.id ?? data.game_id,
-        packageId: data.id,
-        gameName: game.name,
-        packageName: data.name,
-        price: Number(data.selling_price),
-        // Supplier cost comes from the package.
-        costPrice: data.price === null ? null : Number(data.price),
-        supplierId: data.supplier_id ?? null,
-        supplierProductId: data.supplier_product_id ?? null,
-        supplierProductKey: data.supplier_product_key ?? null,
-        supplierPrice:
-          data.supplier_price === null || data.supplier_price === undefined
-            ? null
-            : Number(data.supplier_price),
-        supplierCurrency: data.supplier_currency ?? null,
-        exchangeRate:
-          data.exchange_rate === null || data.exchange_rate === undefined
-            ? null
-            : Number(data.exchange_rate),
-        profitMargin:
-          data.profit_margin === null || data.profit_margin === undefined
-            ? null
-            : Number(data.profit_margin),
-        pricingMode: data.pricing_mode ?? null,
-      };
+    if (!dto.packageId) {
+      throw new BadRequestException('packageId is required');
     }
 
-    if (!dto.gameId || !dto.gameName || !dto.packageName) {
-      throw new BadRequestException(
-        'packageId is required (or provide gameId, gameName and packageName)',
-      );
+    const { data, error } = await this.supabase.client
+      .from('packages')
+      .select(
+        'id, game_id, name, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, is_active, is_published, requires_uid, requires_server_id)',
+      )
+      .eq('id', dto.packageId)
+      .maybeSingle();
+
+    if (error) this.fail('Fetch package', error);
+    if (
+      !data ||
+      !data.is_active ||
+      data.is_published === false ||
+      data.supplier_available === false
+    ) {
+      throw new BadRequestException('Package is not available');
+    }
+    if (Number(data.selling_price) <= 0) {
+      throw new BadRequestException('Package price is not configured');
     }
 
-    if (!dto.playerId?.trim()) {
-      throw new BadRequestException('playerId is required');
+    const game: any = data.games;
+    if (!game || game.is_active === false || game.is_published === false) {
+      throw new BadRequestException('Game is not available');
     }
-
-    const product = resolveProduct(dto.gameId, dto.gameName, dto.packageName);
-    if (!product) throw new BadRequestException('Unknown game or package');
+    if (game.requires_uid && !dto.playerId?.trim()) {
+      throw new BadRequestException('Player UID is required for this game');
+    }
+    if (game.requires_server_id && !dto.serverId?.trim()) {
+      throw new BadRequestException('Server ID is required for this game');
+    }
 
     return {
-      gameId: null,
-      packageId: null,
-      gameName: dto.gameName.trim(),
-      packageName: product.name,
-      price: product.price,
-      // Legacy catalog entries carry no cost information.
-      costPrice: null,
+      gameId: game.id ?? data.game_id,
+      packageId: data.id,
+      gameName: game.name,
+      packageName: data.name,
+      price: Number(data.selling_price),
+      // Supplier cost comes from the package.
+      costPrice: data.price === null ? null : Number(data.price),
+      supplierId: data.supplier_id ?? null,
+      supplierProductId: data.supplier_product_id ?? null,
+      supplierProductKey: data.supplier_product_key ?? null,
+      supplierPrice:
+        data.supplier_price === null || data.supplier_price === undefined
+          ? null
+          : Number(data.supplier_price),
+      supplierCurrency: data.supplier_currency ?? null,
+      exchangeRate:
+        data.exchange_rate === null || data.exchange_rate === undefined
+          ? null
+          : Number(data.exchange_rate),
+      profitMargin:
+        data.profit_margin === null || data.profit_margin === undefined
+          ? null
+          : Number(data.profit_margin),
+      pricingMode: data.pricing_mode ?? null,
     };
   }
 
@@ -393,7 +375,7 @@ export class OrderService {
     const { data, error } = await this.supabase.client
       .from('orders')
       .select(
-        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at',
+        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at, refund_status, refund_amount, refunded_at',
       )
       .eq('id', id)
       .eq('user_id', userId)
@@ -432,7 +414,7 @@ export class OrderService {
     let query = this.supabase.client
       .from('orders')
       .select(
-        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at',
+        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at, refund_status, refund_amount, refunded_at',
         { count: 'exact' },
       )
       .eq('user_id', userId)
@@ -609,6 +591,10 @@ export class OrderService {
       ['bkash', 'nagad', 'bank'].includes(filters.paymentMethod)
     ) {
       query = query.eq('payment_method', filters.paymentMethod);
+    }
+
+    if (filters.refundStatus) {
+      query = query.eq('refund_status', filters.refundStatus);
     }
 
     const search = filters.search?.trim().replace(/[^A-Za-z0-9._-]/g, '');
@@ -810,6 +796,8 @@ export class OrderService {
       .from('orders')
       .update({
         status: 'failed',
+        // Confirmed orders are paid, so the money is owed back.
+        refund_status: 'pending',
         notes: JSON.stringify(notes),
         updated_at: new Date().toISOString(),
       })
@@ -834,6 +822,72 @@ export class OrderService {
       fromStatus: 'confirmed',
       toStatus: 'failed',
       metadata: { reason: failureReason },
+    });
+
+    return data;
+  }
+
+  /**
+   * Admin has sent the money back for a failed order. This only records the
+   * refund; the transfer itself happens outside the system.
+   */
+  async markRefunded(
+    id: string,
+    adminId: string,
+    input: { amount?: number; reference?: string } = {},
+  ) {
+    const existing = await this.getOne(id);
+    if (existing.status !== 'failed') {
+      throw new ConflictException('Only failed orders can be refunded');
+    }
+    if (
+      existing.supplier_order_id &&
+      !['failed', 'partially_delivered', 'partially_failed'].includes(
+        existing.supplier_status,
+      )
+    ) {
+      throw new ConflictException(
+        `Supplier order is '${existing.supplier_status}'; sync it before refunding`,
+      );
+    }
+
+    const paid = Number(existing.amount) || 0;
+    const amount = input.amount ?? paid;
+    if (amount <= 0 || amount > paid) {
+      throw new BadRequestException(
+        'Refund must be more than 0 and at most the paid amount',
+      );
+    }
+
+    const now = new Date().toISOString();
+    const reference = input.reference?.trim() || null;
+    const { data, error } = await this.supabase.client
+      .from('orders')
+      .update({
+        refund_status: 'refunded',
+        refund_amount: amount,
+        refund_reference: reference,
+        refunded_at: now,
+        refunded_by: adminId,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .eq('status', 'failed')
+      .in('refund_status', ['none', 'pending'])
+      .select()
+      .maybeSingle();
+
+    if (error) this.fail('Refund order', error);
+    if (!data) throw new ConflictException('Order has already been refunded');
+
+    await this.audit({
+      orderId: id,
+      action: 'order_refunded',
+      actorId: adminId,
+      actorRole: 'admin',
+      fromStatus: 'failed',
+      toStatus: 'failed',
+      metadata: { amount, reference },
     });
 
     return data;

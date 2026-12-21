@@ -1,5 +1,6 @@
 import { Test, type TestingModule } from '@nestjs/testing';
 
+import { createFakeSupabase } from '../testing/fake-supabase.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { OrderService } from './orders.service.js';
 import type { CreateOrderDto } from './dto/create-order.dto.js';
@@ -212,4 +213,72 @@ describe('OrderService customer list', () => {
     expect(result.data).toHaveLength(1);
     expect(result.pagination.total).toBe(1);
   });
+});
+
+describe('OrderService package requirement', () => {
+  it('never prices an order from client-supplied names', async () => {
+    const { service, orders } = await buildService();
+
+    await expect(
+      service.createPending(
+        { gameId: 'ff', gameName: 'Free Fire', packageName: '25 Diamonds', playerId: '123456789' } as any,
+        'customer-1',
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(orders).toHaveLength(0);
+  });
+});
+
+describe('OrderService refunds', () => {
+  function build(overrides: Row = {}) {
+    const db = {
+      orders: [
+        { id: 'order-1', status: 'failed', amount: 100, refund_status: 'pending', supplier_order_id: null, supplier_status: null, notes: null, ...overrides } as Record<string, any>,
+      ],
+      order_audit_logs: [] as Record<string, any>[],
+    };
+    return { db, service: new OrderService(createFakeSupabase(db)) };
+  }
+
+  it('marks a refund as owed when an admin fails a paid order', async () => {
+    const { db, service } = build({ status: 'confirmed', refund_status: 'none' });
+
+    await service.markFailed('order-1', 'admin-1', 'No stock');
+
+    expect(db.orders[0]).toMatchObject({ status: 'failed', refund_status: 'pending' });
+  });
+
+  it('records a full refund once', async () => {
+    const { db, service } = build();
+
+    await service.markRefunded('order-1', 'admin-1', { reference: 'TRX9' });
+
+    expect(db.orders[0]).toMatchObject({
+      status: 'failed',
+      refund_status: 'refunded',
+      refund_amount: 100,
+      refund_reference: 'TRX9',
+      refunded_by: 'admin-1',
+    });
+    expect(db.order_audit_logs[0]).toMatchObject({ action: 'order_refunded', actor_id: 'admin-1' });
+    await expect(service.markRefunded('order-1', 'admin-1', {})).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rejects a refund larger than the paid amount', async () => {
+    const { service } = build();
+    await expect(service.markRefunded('order-1', 'admin-1', { amount: 101 })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('refuses to refund an order that has not failed', async () => {
+    const { service } = build({ status: 'confirmed', refund_status: 'none' });
+    await expect(service.markRefunded('order-1', 'admin-1', {})).rejects.toMatchObject({ status: 409 });
+  });
+
+  it.each(['pending', 'delivered'])(
+    'refuses to refund while the supplier order is %s',
+    async (supplier_status) => {
+      const { service } = build({ supplier_order_id: 'RG-1', supplier_status });
+      await expect(service.markRefunded('order-1', 'admin-1', {})).rejects.toMatchObject({ status: 409 });
+    },
+  );
 });
