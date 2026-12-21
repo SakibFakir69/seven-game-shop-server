@@ -82,6 +82,28 @@ export interface RechargeGamesOrder {
   [key: string]: unknown;
 }
 
+export interface RechargeGamesOrderQuery {
+  status?: string;
+  /** Unix seconds. */
+  since?: number;
+  limit?: number;
+  ids?: string[];
+  buyerRefs?: string[];
+}
+
+export interface RechargeGamesWallet {
+  balance_usdt?: string;
+  balance_micro?: number;
+  ledger?: Array<{
+    at?: number | string;
+    kind?: string;
+    amount?: string | number;
+    balance_after?: string | number;
+    ref?: string | null;
+    note?: string | null;
+  }>;
+}
+
 export interface RechargeGamesBatchResult {
   results?: Array<{
     index?: number;
@@ -320,7 +342,7 @@ export class RechargeGamesClient {
     return this.request('/v1/ping');
   }
 
-  async getBalance(): Promise<{ balance_usdt?: string; balance_micro?: number }> {
+  async getBalance(): Promise<RechargeGamesWallet> {
     return this.request('/v1/balance');
   }
 
@@ -376,6 +398,33 @@ export class RechargeGamesClient {
     return this.request<RechargeGamesOrder>(
       `/v1/orders/${encodeURIComponent(orderId)}`,
     );
+  }
+
+  /** Newest first, at most 500. The supplier leaves unknown IDs out. */
+  async listOrders(
+    query: RechargeGamesOrderQuery,
+  ): Promise<RechargeGamesOrder[]> {
+    const payload = await this.request<any>('/v1/orders', {
+      query: {
+        status: query.status ?? '',
+        since: query.since ? String(query.since) : '',
+        limit: query.limit ? String(query.limit) : '',
+        ids: (query.ids ?? []).join(','),
+        buyer_ref: (query.buyerRefs ?? []).join(','),
+      },
+    });
+    // The supplier's docs do not show how the list is wrapped.
+    const orders = [payload, payload?.orders, payload?.data, payload?.results].find(
+      Array.isArray,
+    );
+    if (!orders) {
+      throw new RechargeGamesApiError(
+        'RechargeGames returned an order list in an unknown format.',
+        0,
+        'unexpected_response',
+      );
+    }
+    return orders;
   }
 
   /**

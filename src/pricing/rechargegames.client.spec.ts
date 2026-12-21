@@ -230,3 +230,31 @@ describe('RechargeGamesClient API calls', () => {
     expect(() => client.assertConfigured()).toThrow(/RECHARGEGAME_API_KEY/);
   });
 });
+
+describe('RechargeGamesClient order list', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+  const reply = (body: unknown) => {
+    vi.stubEnv('RECHARGEGAME_API_KEY', 'test-key');
+    const fetchMock = vi.fn(async (_url: string) => new Response(JSON.stringify(body)));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  };
+
+  it.each([[[{ order_id: 'A' }]], [{ orders: [{ order_id: 'A' }] }], [{ data: [{ order_id: 'A' }] }]])(
+    'reads %j',
+    async (body) => {
+      const fetchMock = reply(body);
+      const orders = await new RechargeGamesClient().listOrders({ ids: ['A', 'B'], limit: 100 });
+      expect(orders).toEqual([{ order_id: 'A' }]);
+      expect(new URL(fetchMock.mock.calls[0][0]).searchParams.get('ids')).toBe('A,B');
+    },
+  );
+
+  it('rejects an unknown shape instead of treating it as no orders', async () => {
+    reply({ something: 'else' });
+    await expect(new RechargeGamesClient().listOrders({})).rejects.toMatchObject({ code: 'unexpected_response' });
+  });
+});
