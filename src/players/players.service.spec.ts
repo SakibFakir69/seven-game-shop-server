@@ -99,3 +99,23 @@ describe('PlayersService', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 });
+
+describe('PlayersService username lookup', () => {
+  const build = (result: Record<string, unknown>) =>
+    new PlayersService(supabaseWith(MLBB), { lookup: async () => result } as any);
+  const dto = { gameId: MLBB.id, playerId: '123456789' };
+
+  it('returns the real username for the customer to confirm', async () => {
+    const result = await build({ status: 'found', username: 'Pro', region: 'BD' }).verify(dto, 'c');
+    expect(result).toMatchObject({ verified: true, usernameVerified: true, username: 'Pro', playerRegion: 'BD' });
+  });
+
+  it('rejects a player that does not exist', async () => {
+    await expect(build({ status: 'not_found', username: null, region: null }).verify(dto, 'c')).rejects.toThrow(/not found/i);
+  });
+
+  it('does not claim a username when the lookup is unavailable', async () => {
+    const result = await build({ status: 'unavailable', username: null, region: null }).verify(dto, 'c');
+    expect(result).toMatchObject({ usernameVerified: false, username: null });
+  });
+});

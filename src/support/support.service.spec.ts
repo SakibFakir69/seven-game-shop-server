@@ -54,6 +54,10 @@ function supabaseMock(options: Options = {}) {
         },
         eq: () => chain,
         order: () => chain,
+        gt: () => chain,
+        gte: () => chain,
+        in: () => chain,
+        limit: () => chain,
         single: async () => result(),
         maybeSingle: async () => result(),
         // Supabase builders are thenables — the mock mirrors that.

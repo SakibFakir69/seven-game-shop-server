@@ -1,7 +1,42 @@
 import type { SupabaseService } from '../supabase/supabase.service.js';
 
 export type Row = Record<string, any>;
-type Mode = 'select' | 'insert' | 'update';
+type Mode = 'select' | 'insert' | 'update' | 'upsert';
+type Test = (row: Row) => boolean;
+
+/** Splits on commas outside parentheses. */
+function splitTop(expression: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let current = '';
+  for (const char of expression) {
+    if (char === ',' && depth === 0) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    current += char;
+  }
+  return [...parts, current];
+}
+
+/** The subset of PostgREST `or()` syntax the services use. */
+function parseCondition(condition: string): Test {
+  if (condition.startsWith('and(')) {
+    const tests = splitTop(condition.slice(4, -1)).map(parseCondition);
+    return (row) => tests.every((test) => test(row));
+  }
+  const [, column, operator, value] = /^(\w+)\.(\w+)\.(.*)$/s.exec(condition) ?? [];
+  if (operator === 'eq') return (row) => String(row[column]) === value;
+  if (operator === 'in') return (row) => value.slice(1, -1).split(',').includes(row[column]);
+  if (operator === 'ilike') {
+    const needle = value.replaceAll('%', '').toLowerCase();
+    return (row) => String(row[column] ?? '').toLowerCase().includes(needle);
+  }
+  throw new Error(`Unsupported or() condition: ${condition}`);
+}
 
 /** In-memory stand-in for the Supabase query builder used by the services. */
 export function createFakeSupabase(
@@ -11,15 +46,26 @@ export function createFakeSupabase(
   function from(table: string) {
     let mode: Mode = 'select';
     let payload: Row | Row[] | null = null;
-    const filters: Array<{ column: string; value: any; op: 'eq' | 'in' | 'contains' }> = [];
+    const filters: Array<{ column: string; value: any; op: 'eq' | 'is' | 'in' | 'contains' }> = [];
     let limitCount: number | null = null;
+    const tests: Test[] = [];
+    const orders: Array<{ column: string; ascending: boolean }> = [];
+    let range: [number, number] | null = null;
+    let head = false;
+    let conflictKeys: string[] = [];
+    const compare = (column: string, test: (value: any) => boolean) => {
+      tests.push((row) => row[column] !== null && row[column] !== undefined && test(row[column]));
+      return chain;
+    };
 
     const tableRows = (): Row[] => db[table];
 
     const matches = (row: Row) =>
+      tests.every((test) => test(row)) &&
       filters.every((filter) => {
         const value = row[filter.column];
         if (filter.op === 'eq') return value === filter.value;
+        if (filter.op === 'is') return (value ?? null) === filter.value;
         if (filter.op === 'in') return Array.isArray(filter.value) && filter.value.includes(value);
         if (filter.op === 'contains') {
           if (!Array.isArray(value)) return false;
@@ -28,7 +74,7 @@ export function createFakeSupabase(
         return false;
       });
 
-    const execute = (): { data: any; error: any } => {
+    const execute = (): { data: any; error: any; count?: number } => {
       if (options.failOn?.(table, mode, payload)) {
         return { data: null, error: { code: 'XX000', message: 'database unavailable' } };
       }
@@ -44,9 +90,21 @@ export function createFakeSupabase(
             }
           }
         }
-        const inserted = items.map((item) => ({ ...item }));
+        const inserted = items.map((item) => ({
+          // Columns the real tables fill in by default.
+          id: `fake-${tableRows().length + 1}`,
+          created_at: new Date().toISOString(),
+          ...item,
+        }));
         tableRows().push(...inserted);
         return { data: inserted, error: null };
+      }
+      if (mode === 'upsert') {
+        for (const item of payload as Row[]) {
+          const exists = tableRows().some((row) => conflictKeys.every((key) => row[key] === item[key]));
+          if (!exists) tableRows().push({ ...item });
+        }
+        return { data: null, error: null };
       }
       if (mode === 'update') {
         const updated: Row[] = [];
@@ -58,12 +116,46 @@ export function createFakeSupabase(
         return { data: updated, error: null };
       }
       let result = tableRows().filter(matches).map((row) => ({ ...row }));
+      const count = result.length;
+      for (const { column, ascending } of [...orders].reverse()) {
+        result = result.toSorted((a, b) => {
+          const [x, y] = [a[column] ?? '', b[column] ?? ''];
+          return (x < y ? -1 : x > y ? 1 : 0) * (ascending ? 1 : -1);
+        });
+      }
+      if (range) result = result.slice(range[0], range[1] + 1);
       if (limitCount !== null) result = result.slice(0, limitCount);
-      return { data: result, error: null };
+      return { data: head ? null : result, error: null, count };
     };
 
     const chain: any = {
-      select: () => chain,
+      select: (_columns?: string, selectOptions?: { head?: boolean }) => {
+        head = selectOptions?.head === true;
+        return chain;
+      },
+      upsert: (rows: Row | Row[], upsertOptions: { onConflict: string }) => {
+        mode = 'upsert';
+        payload = Array.isArray(rows) ? rows : [rows];
+        conflictKeys = upsertOptions.onConflict.split(',');
+        return chain;
+      },
+      or: (expression: string) => {
+        const any = splitTop(expression).map(parseCondition);
+        tests.push((row) => any.some((test) => test(row)));
+        return chain;
+      },
+      neq: (column: string, value: any) => compare(column, (v) => v !== value),
+      gt: (column: string, value: any) => compare(column, (v) => v > value),
+      gte: (column: string, value: any) => compare(column, (v) => v >= value),
+      lte: (column: string, value: any) => compare(column, (v) => v <= value),
+      order: (column: string, orderOptions?: { ascending?: boolean }) => {
+        orders.push({ column, ascending: orderOptions?.ascending !== false });
+        return chain;
+      },
+      range: (start: number, end: number) => {
+        range = [start, end];
+        return chain;
+      },
       insert: (rows: Row | Row[]) => {
         mode = 'insert';
         payload = rows;
@@ -76,6 +168,10 @@ export function createFakeSupabase(
       },
       eq: (column: string, value: any) => {
         filters.push({ column, value, op: 'eq' });
+        return chain;
+      },
+      is: (column: string, value: null | boolean) => {
+        filters.push({ column, value, op: 'is' });
         return chain;
       },
       in: (column: string, value: any[]) => {

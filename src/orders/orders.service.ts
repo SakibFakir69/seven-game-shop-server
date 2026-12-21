@@ -10,6 +10,12 @@ import {
 
 import { randomBytes } from 'node:crypto';
 import { SupabaseService } from '../supabase/supabase.service.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
+import {
+  orderNotification,
+  type OrderEvent,
+} from '../notifications/order-messages.js';
+import { PlayersService } from '../players/players.service.js';
 import { SupplierOrdersService } from '../pricing/supplier-orders.service.js';
 import type { CreateOrderDto } from './dto/create-order.dto.js';
 import type { SubmitPaymentDto } from './dto/submit-payment.dto.js';
@@ -85,6 +91,7 @@ interface ResolvedOrderProduct {
   exchangeRate?: number | null;
   profitMargin?: number | null;
   pricingMode?: string | null;
+  username: string | null;
 }
 
 interface AuditInput {
@@ -115,6 +122,42 @@ function parseNotes(notes: unknown): OrderNotes {
   return {};
 }
 
+const PRICE_VALID_MS = 24 * 60 * 60 * 1000;
+
+/** Supplier states in which nothing more will be topped up automatically. */
+const SETTLED_SUPPLIER_STATUSES = [
+  'failed',
+  'partially_delivered',
+  'partially_failed',
+];
+
+export interface SupplierCheck {
+  /** The admin checked the supplier panel and accepts the double top-up risk. */
+  supplierChecked?: boolean;
+}
+
+/** Changing an order by hand while the supplier works can pay or top up twice. */
+function assertSupplierSettled(
+  order: any,
+  check: SupplierCheck,
+  alsoAllowed: string[] = [],
+): void {
+  const status = order.supplier_status;
+  if (
+    !status ||
+    check.supplierChecked === true ||
+    SETTLED_SUPPLIER_STATUSES.includes(status) ||
+    alsoAllowed.includes(status)
+  ) {
+    return;
+  }
+  throw new ConflictException(
+    status === 'submitting'
+      ? 'The supplier may have accepted this order. Submit it to the supplier again to find out, or check the supplier panel and send supplierChecked: true.'
+      : `Supplier order is '${status}'. Sync it first, or check the supplier panel and send supplierChecked: true.`,
+  );
+}
+
 @Injectable()
 export class OrderService {
   private readonly logger = new Logger(OrderService.name);
@@ -122,7 +165,20 @@ export class OrderService {
   constructor(
     private readonly supabase: SupabaseService,
     @Optional() private readonly supplierOrders?: SupplierOrdersService,
+    @Optional() private readonly players?: PlayersService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
+
+  private async notifyCustomer(
+    event: OrderEvent,
+    order: any,
+    detail?: string | null,
+  ) {
+    await this.notifications?.notifyUser(
+      order.user_id,
+      orderNotification(event, order, detail),
+    );
+  }
 
   private fail(action: string, error: unknown): never {
     const message =
@@ -162,7 +218,7 @@ export class OrderService {
     const { data, error } = await this.supabase.client
       .from('packages')
       .select(
-        'id, game_id, name, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, is_active, is_published, requires_uid, requires_server_id)',
+        'id, game_id, name, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, slug, supplier_game_slug, is_active, is_published, requires_uid, requires_server_id)',
       )
       .eq('id', dto.packageId)
       .maybeSingle();
@@ -190,6 +246,14 @@ export class OrderService {
     if (game.requires_server_id && !dto.serverId?.trim()) {
       throw new BadRequestException('Server ID is required for this game');
     }
+    // The client also shows a name, but only this one is trusted and stored.
+    const player = game.requires_uid
+      ? await this.players?.checkPlayer(
+          game,
+          dto.playerId!.trim(),
+          dto.serverId?.trim(),
+        )
+      : undefined;
 
     return {
       gameId: game.id ?? data.game_id,
@@ -216,6 +280,7 @@ export class OrderService {
           ? null
           : Number(data.profit_margin),
       pricingMode: data.pricing_mode ?? null,
+      username: player?.username ?? null,
     };
   }
 
@@ -276,7 +341,7 @@ export class OrderService {
           quantity,
           region: dto.region ?? null,
           serverId: dto.serverId ?? null,
-          verifiedUsername: dto.verifiedUsername ?? null,
+          verifiedUsername: product.username,
         }),
       })
       .select()
@@ -303,6 +368,7 @@ export class OrderService {
       orderId: data.id,
       orderNumber: data.order_number,
       buyerRef: data.order_number,
+      username: product.username,
       amount: Number(data.amount),
       status: data.status,
     };
@@ -635,6 +701,68 @@ export class OrderService {
   }
 
   /**
+   * Reason to stop the automatic top-up, or null. The payment is still
+   * accepted: the customer has already sent the money at this point.
+   */
+  private async topUpHoldReason(order: any): Promise<string | null> {
+    if (!order.package_id) return 'the package no longer exists';
+    const { data: pkg, error } = await this.supabase.client
+      .from('packages')
+      .select('price, selling_price, is_active, is_published, supplier_available')
+      .eq('id', order.package_id)
+      .maybeSingle();
+    if (error) return 'the current price could not be checked';
+    if (!pkg) return 'the package no longer exists';
+    if (
+      !pkg.is_active ||
+      pkg.is_published === false ||
+      pkg.supplier_available === false
+    ) {
+      return 'the package is no longer on sale';
+    }
+
+    const quantity = Number(order.quantity) || 1;
+    const paid = Number(order.amount) || 0;
+    const cost = (Number(pkg.price) || 0) * quantity;
+    const originalCost = Number(order.cost_price) || 0;
+    if (cost > paid + 0.01 && cost > originalCost + 0.01) {
+      return `the cost is now ${cost} BDT but the customer paid ${paid} BDT`;
+    }
+    const price = (Number(pkg.selling_price) || 0) * quantity;
+    const age = Date.now() - new Date(order.created_at).getTime();
+    if (price > paid + 0.01 && age > PRICE_VALID_MS) {
+      return `the order is over 24 hours old and the price is now ${price} BDT, not ${paid} BDT`;
+    }
+    return null;
+  }
+
+  private async holdTopUp(order: any, reason: string, adminId: string) {
+    const message = `Held: ${reason}. Submit it to the supplier manually, or mark it failed and refund it.`;
+    const { data, error } = await this.supabase.client
+      .from('orders')
+      .update({ supplier_failure_reason: message })
+      .eq('id', order.id)
+      .select()
+      .maybeSingle();
+    if (error) {
+      this.logger.warn(
+        `Unable to save hold reason for ${order.order_number}: ${error.message}`,
+      );
+    }
+    await this.audit({
+      orderId: order.id,
+      action: 'supplier_order_held',
+      actorId: adminId,
+      actorRole: 'admin',
+      metadata: { reason },
+    });
+    return {
+      ...(data ?? order),
+      supplier_result: { submitted: false, held: true, error: message },
+    };
+  }
+
+  /**
    * Admin confirms the trxId is real against the bKash/Nagad statement.
    * Atomic: only an order whose payment was submitted can be confirmed.
    */
@@ -666,6 +794,8 @@ export class OrderService {
       metadata: { paymentMethod: data.payment_method, trxId: data.payment_id },
     });
 
+    await this.notifyCustomer('confirmed', data);
+
     // Automatic supplier top-up: only supplier-linked packages are submitted.
     // Payment confirmation must succeed even if the supplier call fails; the
     // failure is audited and the admin can retry from the order.
@@ -677,6 +807,8 @@ export class OrderService {
       data.supplier_id &&
       data.status === 'confirmed'
     ) {
+      const holdReason = await this.topUpHoldReason(data);
+      if (holdReason) return this.holdTopUp(data, holdReason, adminId);
       try {
         const result = await this.supplierOrders.submitForOrder(id, adminId);
         supplierResult = result;
@@ -740,34 +872,49 @@ export class OrderService {
         trxId: existing.payment_id,
       },
     });
+    await this.notifyCustomer('rejected', data, rejectionReason);
 
     return data;
   }
 
+  /** Update only if neither status changed since the order was read. */
+  private updateUnchanged(existing: any, update: Record<string, unknown>) {
+    const query = this.supabase.client
+      .from('orders')
+      .update(update)
+      .eq('id', existing.id)
+      .eq('status', existing.status);
+    return existing.supplier_status
+      ? query.eq('supplier_status', existing.supplier_status)
+      : query.is('supplier_status', null);
+  }
+
   /** Admin has manually topped up the player's account -> mark delivered. */
-  async markDelivered(id: string, adminId: string) {
-    await this.getOne(id);
+  async markDelivered(id: string, adminId: string, check: SupplierCheck = {}) {
+    const existing = await this.getOne(id);
+    // An order failed by hand can still be delivered by the supplier.
+    const correctsFailure =
+      existing.status === 'failed' &&
+      existing.supplier_status === 'delivered' &&
+      existing.refund_status !== 'refunded';
+    if (existing.status !== 'confirmed' && !correctsFailure) {
+      throw new ConflictException('Payment must be confirmed first');
+    }
+    assertSupplierSettled(existing, check, ['delivered']);
 
     const now = new Date().toISOString();
-    const { data, error } = await this.supabase.client
-      .from('orders')
-      .update({
-        status: 'delivered',
-        completed_at: now,
-        updated_at: now,
-      })
-      .eq('id', id)
-      .eq('status', 'confirmed')
-      .select()
-      .maybeSingle();
+    let query = this.updateUnchanged(existing, {
+      status: 'delivered',
+      completed_at: now,
+      updated_at: now,
+      ...(correctsFailure ? { refund_status: 'none' } : {}),
+    });
+    if (correctsFailure) query = query.in('refund_status', ['none', 'pending']);
+    const { data, error } = await query.select().maybeSingle();
 
     if (error) this.fail('Deliver order', error);
     if (!data) {
-      const current = await this.getOne(id);
-      if (current.status !== 'confirmed') {
-        throw new ConflictException('Payment must be confirmed first');
-      }
-      throw new ConflictException('Already marked as delivered/failed');
+      throw new ConflictException('Order was just changed. Reload and try again.');
     }
 
     await this.audit({
@@ -775,16 +922,27 @@ export class OrderService {
       action: 'order_delivered',
       actorId: adminId,
       actorRole: 'admin',
-      fromStatus: 'confirmed',
+      fromStatus: existing.status,
       toStatus: 'delivered',
+      metadata: check.supplierChecked ? { supplierChecked: true } : {},
     });
+    await this.notifyCustomer('delivered', data);
 
     return data;
   }
 
   /** Admin couldn't complete the manual top-up */
-  async markFailed(id: string, adminId: string, reason?: string) {
+  async markFailed(
+    id: string,
+    adminId: string,
+    reason?: string,
+    check: SupplierCheck = {},
+  ) {
     const existing = await this.getOne(id);
+    if (existing.status !== 'confirmed') {
+      throw new ConflictException('Payment must be confirmed first');
+    }
+    assertSupplierSettled(existing, check);
     const failureReason = reason?.trim() || 'Could not complete top-up';
     const notes = {
       ...parseNotes(existing.notes),
@@ -792,26 +950,19 @@ export class OrderService {
       failedBy: adminId,
     };
 
-    const { data, error } = await this.supabase.client
-      .from('orders')
-      .update({
-        status: 'failed',
-        // Confirmed orders are paid, so the money is owed back.
-        refund_status: 'pending',
-        notes: JSON.stringify(notes),
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', id)
-      .eq('status', 'confirmed')
+    const { data, error } = await this.updateUnchanged(existing, {
+      status: 'failed',
+      // Confirmed orders are paid, so the money is owed back.
+      refund_status: 'pending',
+      notes: JSON.stringify(notes),
+      updated_at: new Date().toISOString(),
+    })
       .select()
       .maybeSingle();
 
     if (error) this.fail('Fail order', error);
     if (!data) {
-      if (existing.status !== 'confirmed') {
-        throw new ConflictException('Payment must be confirmed first');
-      }
-      throw new ConflictException('Already processed');
+      throw new ConflictException('Order was just changed. Reload and try again.');
     }
 
     await this.audit({
@@ -821,8 +972,12 @@ export class OrderService {
       actorRole: 'admin',
       fromStatus: 'confirmed',
       toStatus: 'failed',
-      metadata: { reason: failureReason },
+      metadata: {
+        reason: failureReason,
+        ...(check.supplierChecked ? { supplierChecked: true } : {}),
+      },
     });
+    await this.notifyCustomer('failed', data);
 
     return data;
   }
@@ -834,22 +989,13 @@ export class OrderService {
   async markRefunded(
     id: string,
     adminId: string,
-    input: { amount?: number; reference?: string } = {},
+    input: SupplierCheck & { amount?: number; reference?: string } = {},
   ) {
     const existing = await this.getOne(id);
     if (existing.status !== 'failed') {
       throw new ConflictException('Only failed orders can be refunded');
     }
-    if (
-      existing.supplier_order_id &&
-      !['failed', 'partially_delivered', 'partially_failed'].includes(
-        existing.supplier_status,
-      )
-    ) {
-      throw new ConflictException(
-        `Supplier order is '${existing.supplier_status}'; sync it before refunding`,
-      );
-    }
+    assertSupplierSettled(existing, input);
 
     const paid = Number(existing.amount) || 0;
     const amount = input.amount ?? paid;
@@ -861,18 +1007,14 @@ export class OrderService {
 
     const now = new Date().toISOString();
     const reference = input.reference?.trim() || null;
-    const { data, error } = await this.supabase.client
-      .from('orders')
-      .update({
-        refund_status: 'refunded',
-        refund_amount: amount,
-        refund_reference: reference,
-        refunded_at: now,
-        refunded_by: adminId,
-        updated_at: now,
-      })
-      .eq('id', id)
-      .eq('status', 'failed')
+    const { data, error } = await this.updateUnchanged(existing, {
+      refund_status: 'refunded',
+      refund_amount: amount,
+      refund_reference: reference,
+      refunded_at: now,
+      refunded_by: adminId,
+      updated_at: now,
+    })
       .in('refund_status', ['none', 'pending'])
       .select()
       .maybeSingle();
@@ -887,8 +1029,17 @@ export class OrderService {
       actorRole: 'admin',
       fromStatus: 'failed',
       toStatus: 'failed',
-      metadata: { amount, reference },
+      metadata: {
+        amount,
+        reference,
+        ...(input.supplierChecked ? { supplierChecked: true } : {}),
+      },
     });
+    await this.notifyCustomer(
+      'refunded',
+      data,
+      `${amount} BDT${reference ? ` (transaction ${reference})` : ''}`,
+    );
 
     return data;
   }

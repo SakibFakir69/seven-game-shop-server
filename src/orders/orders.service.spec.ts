@@ -282,3 +282,168 @@ describe('OrderService refunds', () => {
     },
   );
 });
+
+describe('OrderService manual changes during a supplier order', () => {
+  function build(overrides: Row = {}) {
+    const db = {
+      orders: [
+        { id: 'order-1', status: 'confirmed', amount: 100, refund_status: 'none', supplier_order_id: null, supplier_status: null, notes: null, ...overrides } as Record<string, any>,
+      ],
+      order_audit_logs: [] as Record<string, any>[],
+    };
+    return { order: db.orders[0], db, service: new OrderService(createFakeSupabase(db)) };
+  }
+
+  it.each(['submitting', 'pending'])('blocks deliver and fail while the supplier is %s', async (supplier_status) => {
+    const { order, service } = build({ supplier_status });
+
+    await expect(service.markDelivered('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+    await expect(service.markFailed('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+    expect(order.status).toBe('confirmed');
+  });
+
+  it('blocks a refund while a timed-out submission is unresolved', async () => {
+    const { order, service } = build({ status: 'failed', refund_status: 'pending', supplier_status: 'submitting' });
+
+    await expect(service.markRefunded('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+    expect(order.refund_status).toBe('pending');
+  });
+
+  it('lets an admin who checked the supplier panel continue, and records it', async () => {
+    const { db, order, service } = build({ supplier_status: 'submitting' });
+
+    await service.markFailed('order-1', 'admin-1', 'Not received', { supplierChecked: true });
+    await service.markRefunded('order-1', 'admin-1', { supplierChecked: true });
+
+    expect(order).toMatchObject({ status: 'failed', refund_status: 'refunded' });
+    expect(db.order_audit_logs.every((row) => row.metadata.supplierChecked === true)).toBe(true);
+  });
+
+  it('still allows manual delivery when no supplier order is running', async () => {
+    const { order, service } = build();
+    await service.markDelivered('order-1', 'admin-1');
+    expect(order.status).toBe('delivered');
+  });
+
+  it('can correct a failed order that the supplier delivered', async () => {
+    const { order, service } = build({ status: 'failed', refund_status: 'pending', supplier_status: 'delivered' });
+
+    await service.markDelivered('order-1', 'admin-1');
+
+    expect(order).toMatchObject({ status: 'delivered', refund_status: 'none' });
+  });
+
+  it.each([
+    { supplier_status: 'delivered', refund_status: 'refunded' },
+    { supplier_status: 'failed', refund_status: 'pending' },
+  ])('does not deliver a failed order when $supplier_status/$refund_status', async (state) => {
+    const { order, service } = build({ status: 'failed', ...state });
+    await expect(service.markDelivered('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+    expect(order.status).toBe('failed');
+  });
+});
+
+describe('OrderService.confirm price check', () => {
+  const HOUR = 3_600_000;
+
+  function build(options: { ageHours?: number; pkg?: Row; order?: Row } = {}) {
+    const db = {
+      orders: [
+        {
+          id: 'order-1', order_number: 'SGS-1', status: 'submitted', amount: 110, cost_price: 100, quantity: 1,
+          package_id: 'pkg-1', supplier_id: 'sup', supplier_product_key: 'k', supplier_status: null,
+          created_at: new Date(Date.now() - (options.ageHours ?? 1) * HOUR).toISOString(),
+          ...options.order,
+        } as Record<string, any>,
+      ],
+      packages: [
+        { id: 'pkg-1', price: 100, selling_price: 110, is_active: true, is_published: true, supplier_available: true, ...options.pkg },
+      ],
+      order_audit_logs: [] as Record<string, any>[],
+    };
+    const submitForOrder = vi.fn(async () => ({ submitted: true }));
+    const service = new OrderService(createFakeSupabase(db), { submitForOrder } as any);
+    return { db, order: db.orders[0], service, submitForOrder };
+  }
+
+  it.each([
+    ['cost now exceeds what was paid', { pkg: { price: 200, selling_price: 220 } }],
+    ['package was switched off', { pkg: { is_active: false } }],
+    ['supplier dropped the package', { pkg: { supplier_available: false } }],
+    ['day-old order is below the current price', { ageHours: 25, pkg: { selling_price: 120 } }],
+  ])('confirms payment but holds the top-up when %s', async (_name, options) => {
+    const { db, order, service, submitForOrder } = build(options);
+
+    const result = await service.confirm('order-1', 'admin-1');
+
+    expect(submitForOrder).not.toHaveBeenCalled();
+    expect(order.status).toBe('confirmed');
+    expect(result.supplier_result).toMatchObject({ submitted: false, held: true });
+    expect(order.supplier_failure_reason).toMatch(/^Held:/);
+    expect(db.order_audit_logs.some((row) => row.action === 'supplier_order_held')).toBe(true);
+  });
+
+  it.each([
+    ['nothing changed', {}],
+    ['an old order still matches the price', { ageHours: 500 }],
+    ['a recent order is below a new price that still covers cost', { pkg: { selling_price: 120 } }],
+    ['the package was already sold below cost on purpose', { order: { cost_price: 150 }, pkg: { price: 150 } }],
+  ])('submits automatically when %s', async (_name, options) => {
+    const { service, submitForOrder } = build(options);
+    await service.confirm('order-1', 'admin-1');
+    expect(submitForOrder).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('OrderService player check on order creation', () => {
+  const build = (checkPlayer: () => Promise<unknown>) => {
+    const { supabase, orders } = supabaseMock();
+    return { orders, service: new OrderService(supabase, undefined, { checkPlayer } as any) };
+  };
+
+  it('stores the server-checked username, never the one sent by the client', async () => {
+    const { orders, service } = build(async () => ({ status: 'found', username: 'RealName', region: null }));
+    const result = await service.createPending({ ...DTO, verifiedUsername: 'Fake' }, 'customer-1');
+    expect(JSON.parse(String(orders[0].notes)).verifiedUsername).toBe('RealName');
+    expect(result.username).toBe('RealName');
+  });
+
+  it('stores no username when it could not be checked', async () => {
+    const { orders, service } = build(async () => ({ status: 'unavailable', username: null, region: null }));
+    await service.createPending({ ...DTO, verifiedUsername: 'Fake' }, 'customer-1');
+    expect(JSON.parse(String(orders[0].notes)).verifiedUsername).toBeNull();
+  });
+
+  it('creates no order for a player that does not exist', async () => {
+    const { orders, service } = build(async () => { throw new Error('Player not found'); });
+    await expect(service.createPending(DTO, 'customer-1')).rejects.toThrow('Player not found');
+    expect(orders).toHaveLength(0);
+  });
+});
+
+describe('OrderService customer notifications', () => {
+  function build(status: string, extra: Row = {}) {
+    const db = {
+      orders: [{ id: 'order-1', order_number: 'SGS-1', user_id: 'u1', status, amount: 100, refund_status: 'none', supplier_status: null, notes: null, ...extra } as Record<string, any>],
+      order_audit_logs: [] as Record<string, any>[],
+    };
+    const notifyUser = vi.fn(async (_userId: string, _input: any) => undefined);
+    return { notifyUser, service: new OrderService(createFakeSupabase(db), undefined, undefined, { notifyUser } as any) };
+  }
+
+  it.each([
+    ['confirm', 'submitted', {}, /confirmed/i],
+    ['reject', 'submitted', {}, /rejected/i],
+    ['markDelivered', 'confirmed', {}, /delivered/i],
+    ['markFailed', 'confirmed', {}, /refund/i],
+    ['markRefunded', 'failed', { refund_status: 'pending' }, /refund/i],
+  ] as const)('tells the customer after %s', async (method, status, extra, text) => {
+    const { notifyUser, service } = build(status, extra);
+    await (service[method] as any)('order-1', 'admin-1');
+    expect(notifyUser).toHaveBeenCalledTimes(1);
+    const [userId, input] = notifyUser.mock.calls[0];
+    expect(userId).toBe('u1');
+    expect(input.orderId).toBe('order-1');
+    expect(`${input.title} ${input.message}`).toMatch(text);
+  });
+});

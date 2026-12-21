@@ -30,6 +30,7 @@ export class CreateOrderDto {
   @MaxLength(100)
   serverId?: string;
 
+  /** Accepted for older clients but ignored; the server looks the name up. */
   @IsOptional()
   @IsString()
   @MaxLength(100)

@@ -4,10 +4,13 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 
+import { NotificationsService } from '../notifications/notifications.service.js';
+import { orderNotification } from '../notifications/order-messages.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import {
   RechargeGamesApiError,
@@ -110,6 +113,23 @@ function buyerRef(order: any): string {
     : String(order.order_number);
 }
 
+/**
+ * Stored while a submit is running. It stays when the outcome is unknown (a
+ * timeout or crash), because the supplier may have accepted the order.
+ */
+export const SUPPLIER_SUBMITTING = 'submitting';
+
+/** True when the supplier answered and clearly did not create the order. */
+function wasRefused(error: unknown): boolean {
+  return (
+    error instanceof RechargeGamesApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 409
+  );
+}
+
 @Injectable()
 export class SupplierOrdersService {
   private readonly logger = new Logger(SupplierOrdersService.name);
@@ -117,6 +137,7 @@ export class SupplierOrdersService {
   constructor(
     private readonly supabase: SupabaseService,
     private readonly recharge: RechargeGamesClient,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   private async audit(input: SupplierAuditInput): Promise<void> {
@@ -269,11 +290,23 @@ export class SupplierOrdersService {
       test: /^(1|true|yes)$/i.test(process.env.RECHARGEGAME_TEST_MODE ?? ''),
     };
 
+    const marked = await this.supabase.client
+      .from('orders')
+      .update({ supplier_status: SUPPLIER_SUBMITTING })
+      .eq('id', order.id)
+      .eq('status', 'confirmed')
+      .is('supplier_order_id', null)
+      .select('id')
+      .maybeSingle();
+    if (marked.error || !marked.data) {
+      this.updateFailed('Start supplier submit', marked.error);
+    }
+
     let response: RechargeGamesBatchResult;
     try {
       response = await this.recharge.createOrder(payload);
-
     } catch (error) {
+      if (wasRefused(error)) await this.clearSubmitting(order);
       const message = this.supplierError(error);
       await this.audit({
         orderId: order.id,
@@ -300,6 +333,7 @@ export class SupplierOrdersService {
     if (supplierOrderIds.length === 0) {
       const message =
         parsed.errors.join('; ') || 'RechargeGames did not create an order';
+      if (parsed.failedParts > 0) await this.clearSubmitting(order);
       await this.audit({
         orderId: order.id,
         action: 'supplier_order_failed',
@@ -319,9 +353,9 @@ export class SupplierOrdersService {
         : 'delivered'
       : statuses.every((s) => s === 'failed')
         ? 'failed'
-        : statuses.some((s) => s === 'pending')
-          ? 'pending'
-          : statuses[0];
+        : statuses.every((s) => s === 'delivered' || s === 'failed')
+          ? 'partially_delivered'
+          : 'pending';
 
     const now = new Date().toISOString();
     const update: Record<string, unknown> = {
@@ -342,8 +376,20 @@ export class SupplierOrdersService {
       .from('orders')
       .update(update)
       .eq('id', order.id)
+      .is('supplier_order_id', null)
       .select('*')
       .maybeSingle();
+    if (!updateResult.error && !updateResult.data) {
+      // A webhook linked (and possibly finished) the order in the meantime.
+      const current = await this.loadOrder(order.id);
+      return {
+        submitted: true,
+        alreadySubmitted: true,
+        supplierOrderIds: asOrderIds(current),
+        supplierStatus: current.supplier_status ?? 'pending',
+        order: current,
+      };
+    }
     if (updateResult.error) {
       this.logger.error(
         `Failed to store supplier order for ${order.order_number}: ${updateResult.error.message}`,
@@ -400,6 +446,86 @@ export class SupplierOrdersService {
     };
   }
 
+  /** Only clears a marker set by this attempt, never an older unknown one. */
+  private async clearSubmitting(order: any): Promise<void> {
+    if (order.supplier_status === SUPPLIER_SUBMITTING) return;
+    const { error } = await this.supabase.client
+      .from('orders')
+      .update({ supplier_status: order.supplier_status ?? null })
+      .eq('id', order.id)
+      .eq('supplier_status', SUPPLIER_SUBMITTING)
+      .is('supplier_order_id', null);
+    if (error) {
+      this.logger.warn(
+        `Unable to clear submit marker for ${order.order_number}: ${error.message}`,
+      );
+    }
+  }
+
+  /**
+   * Find and link an order whose submit timed out, using the buyer_ref we sent.
+   * Multi-part orders are left for an admin resubmit, which returns every part;
+   * one webhook alone cannot tell us the other supplier order ids.
+   */
+  private async linkOrderByBuyerRef(
+    supplierOrderId: string,
+    data: Partial<RechargeGamesOrder>,
+  ): Promise<any | null> {
+    let ref = data.buyer_ref;
+    if (!ref) {
+      try {
+        ref = (await this.recharge.getOrder(supplierOrderId))?.buyer_ref;
+      } catch (error) {
+        this.logger.warn(
+          `Unable to look up supplier order ${supplierOrderId}: ${this.supplierError(error)}`,
+        );
+      }
+    }
+    const match = /^(.+?)(?:-R(\d+))?$/.exec(String(ref ?? '').trim());
+    if (!match) return null;
+
+    const { data: order, error } = await this.supabase.client
+      .from('orders')
+      .select('*')
+      .eq('order_number', match[1])
+      .maybeSingle();
+    if (error) this.updateFailed('Lookup order by buyer_ref', error);
+    if (
+      !order ||
+      order.supplier_order_id ||
+      !order.supplier_product_key ||
+      Number(order.quantity) !== 1 ||
+      buyerRef(order) !== ref
+    ) {
+      return null;
+    }
+
+    const now = new Date().toISOString();
+    const linked = await this.supabase.client
+      .from('orders')
+      .update({
+        supplier_order_id: supplierOrderId,
+        supplier_order_ids: [supplierOrderId],
+        supplier_status: 'pending',
+        supplier_submitted_at: order.supplier_submitted_at ?? now,
+        supplier_updated_at: now,
+        updated_at: now,
+      })
+      .eq('id', order.id)
+      .is('supplier_order_id', null)
+      .select('*')
+      .maybeSingle();
+    if (linked.error || !linked.data) {
+      this.updateFailed('Link supplier order', linked.error);
+    }
+    await this.audit({
+      orderId: order.id,
+      action: 'supplier_order_linked',
+      metadata: { supplierOrderId, buyerRef: ref, source: 'webhook' },
+    });
+    return linked.data;
+  }
+
   /**
    * Apply webhooks that arrived before the supplier order id was stored.
    * Events are recorded before the order lookup, so every such event is
@@ -451,12 +577,12 @@ export class SupplierOrdersService {
 
   private async countDistinctEventParts(
     supplierOrderIds: string[],
-    eventType: 'order.delivered' | 'order.failed',
+    eventTypes: Array<'order.delivered' | 'order.failed'>,
   ): Promise<number> {
     const { data, error } = await this.supabase.client
       .from('supplier_webhook_events')
       .select('supplier_order_id')
-      .eq('event_type', eventType)
+      .in('event_type', eventTypes)
       .in('supplier_order_id', supplierOrderIds);
     if (error) this.updateFailed('Count webhook parts', error);
     return new Set(
@@ -518,6 +644,12 @@ export class SupplierOrdersService {
         .select('*')
         .maybeSingle();
       if (error || !updated) this.updateFailed('Mark order delivered', error);
+      if (updated.status !== fromStatus) {
+        await this.notifications?.notifyUser(
+          updated.user_id,
+          orderNotification('delivered', updated),
+        );
+      }
 
       const changed =
         fromStatus !== updated?.status || order.supplier_status !== 'delivered';
@@ -591,6 +723,12 @@ export class SupplierOrdersService {
       .select('*')
       .maybeSingle();
     if (error || !updated) this.updateFailed('Mark order failed', error);
+    if (updated.status !== fromStatus) {
+      await this.notifications?.notifyUser(
+        updated.user_id,
+        orderNotification('failed', updated),
+      );
+    }
 
     const changed =
       order.supplier_status !== 'failed' ||
@@ -637,10 +775,13 @@ export class SupplierOrdersService {
     order: any,
     status: 'partially_delivered' | 'partially_failed',
     data: Partial<RechargeGamesOrder> | null | undefined,
+    allPartsReported: boolean,
   ): Promise<any> {
     const now = new Date().toISOString();
     const update: Record<string, unknown> = {
-      supplier_status: status,
+      // Reaching here with every part reported means a mix of results (or a
+      // part that was never created); until then the supplier is still working.
+      supplier_status: allPartsReported ? 'partially_delivered' : 'pending',
       supplier_updated_at: now,
       updated_at: now,
     };
@@ -692,14 +833,19 @@ export class SupplierOrdersService {
 
     const eventType =
       status === 'delivered' ? 'order.delivered' : 'order.failed';
-    const parts = await this.countDistinctEventParts(ids, eventType);
+    const parts = await this.countDistinctEventParts(ids, [eventType]);
     if (parts >= ids.length && !missingParts) {
       return this.applyFinalSupplierState(order, status, data, { source });
     }
+    const reported = await this.countDistinctEventParts(ids, [
+      'order.delivered',
+      'order.failed',
+    ]);
     return this.applyPartialProgress(
       order,
       status === 'delivered' ? 'partially_delivered' : 'partially_failed',
       data,
+      reported >= ids.length,
     );
   }
 
@@ -777,7 +923,9 @@ export class SupplierOrdersService {
       }
     }
 
-    const order = await this.findOrderBySupplierOrderId(supplierOrderId);
+    const order =
+      (await this.findOrderBySupplierOrderId(supplierOrderId)) ??
+      (await this.linkOrderByBuyerRef(supplierOrderId, data));
     if (!order) {
       this.logger.warn(
         `RechargeGames webhook ${eventId} references unknown order ${supplierOrderId}`,
@@ -855,7 +1003,12 @@ export class SupplierOrdersService {
         supplier_attempt: nextAttempt,
         supplier_order_id: null,
         supplier_order_ids: [],
-        supplier_status: null,
+        // An unknown earlier submit stays unknown until the supplier answers.
+        supplier_status:
+          previousIds.length === 0 &&
+          order.supplier_status === SUPPLIER_SUBMITTING
+            ? SUPPLIER_SUBMITTING
+            : null,
         supplier_failed_parts: 0,
         supplier_failure_reason: null,
         updated_at: new Date().toISOString(),
