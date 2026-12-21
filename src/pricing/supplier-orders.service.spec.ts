@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { createFakeSupabase, type Row } from '../testing/fake-supabase.js';
-import { RechargeGamesClient } from './rechargegames.client.js';
+import { RechargeGamesApiError, RechargeGamesClient } from './rechargegames.client.js';
 import { SupplierOrdersService } from './supplier-orders.service.js';
 
 type FakeDb = {
@@ -489,5 +489,155 @@ describe('SupplierOrdersService failed orders', () => {
 
     await expect(service.retryFailedOrder('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
     expect(recharge.createOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe('SupplierOrdersService submissions with an unknown outcome', () => {
+  const timeout = new RechargeGamesApiError('timed out', 0, 'timeout');
+  const refused = new RechargeGamesApiError('Out of stock', 422, 'out_of_stock');
+  const event = (data: Row, type = 'order.delivered') =>
+    JSON.stringify({ type, id: 'msg_1', data: { order_id: 'RG-1', ...data } });
+
+  it('remembers that the supplier may have accepted a timed-out order', async () => {
+    const { db, recharge, service } = makeService();
+    recharge.createOrder.mockRejectedValue(timeout);
+
+    await expect(service.submitForOrder('order-1')).rejects.toThrow(/timed out/);
+
+    expect(db.orders[0].supplier_status).toBe('submitting');
+  });
+
+  it('clears the marker when the supplier clearly refused the order', async () => {
+    const { db, recharge, service } = makeService();
+    recharge.createOrder.mockRejectedValue(refused);
+
+    await expect(service.submitForOrder('order-1')).rejects.toThrow(/stock/);
+
+    expect(db.orders[0].supplier_status).toBeNull();
+  });
+
+  it('keeps the marker when a refusal follows an earlier timeout', async () => {
+    const { db, recharge, service } = makeService({ supplier_status: 'submitting' });
+    recharge.createOrder.mockRejectedValue(refused);
+
+    await expect(service.submitForOrder('order-1')).rejects.toThrow(/stock/);
+
+    expect(db.orders[0].supplier_status).toBe('submitting');
+  });
+
+  it('keeps the marker when a retry of an unknown order is refused', async () => {
+    const { db, recharge, service } = makeService({ status: 'failed', supplier_status: 'submitting' });
+    recharge.createOrder.mockRejectedValue(refused);
+
+    await expect(service.retryFailedOrder('order-1', 'admin-1')).rejects.toThrow(/stock/);
+
+    expect(db.orders[0].supplier_status).toBe('submitting');
+  });
+
+  it('delivers a timed-out order from the webhook buyer_ref', async () => {
+    const { db, recharge, service } = makeService({ quantity: 1, supplier_status: 'submitting' });
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+
+    await service.handleWebhook(event({ buyer_ref: 'SGS-1' }), {});
+
+    expect(db.orders[0]).toMatchObject({
+      status: 'delivered',
+      supplier_order_id: 'RG-1',
+      supplier_order_ids: ['RG-1'],
+      supplier_status: 'delivered',
+    });
+  });
+
+  it('asks the supplier for the buyer_ref when the webhook has none', async () => {
+    const { db, recharge, service } = makeService({ quantity: 1, supplier_status: 'submitting' });
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+    recharge.getOrder.mockResolvedValue({ order_id: 'RG-1', buyer_ref: 'SGS-1' });
+
+    await service.handleWebhook(event({}), {});
+
+    expect(db.orders[0].status).toBe('delivered');
+  });
+
+  it('ignores a webhook that belongs to an earlier attempt', async () => {
+    const { db, recharge, service } = makeService({ quantity: 1, supplier_attempt: 2 });
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+
+    await expect(service.handleWebhook(event({ buyer_ref: 'SGS-1' }), {})).resolves.toMatchObject({ processed: false });
+
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_order_id: null });
+  });
+
+  it('does not finish a multi-part order from one unlinked part', async () => {
+    const { db, recharge, service } = makeService({ quantity: 2, supplier_status: 'submitting' });
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+
+    await service.handleWebhook(event({ buyer_ref: 'SGS-1' }), {});
+
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_order_id: null });
+  });
+
+  it('keeps the webhook result when it lands while the submit is in flight', async () => {
+    const { db, recharge, service } = makeService({ quantity: 1 });
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+    recharge.createOrder.mockImplementation(async () => {
+      await service.handleWebhook(event({ buyer_ref: 'SGS-1' }), {});
+      return { order_id: 'RG-1', status: 'pending' };
+    });
+
+    await service.submitForOrder('order-1');
+
+    expect(db.orders[0]).toMatchObject({ status: 'delivered', supplier_status: 'delivered' });
+  });
+});
+
+describe('SupplierOrdersService mixed multi-part results', () => {
+  it('does not deliver on submit when one of two parts failed', async () => {
+    const { db, recharge, service } = makeService();
+    recharge.createOrder.mockResolvedValue({
+      results: [
+        { order: { order_id: 'RG-1', status: 'delivered' } },
+        { order: { order_id: 'RG-2', status: 'failed' } },
+      ],
+    });
+
+    await service.submitForOrder('order-1');
+
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_status: 'partially_delivered' });
+  });
+
+  it('stays pending until every part has reported', async () => {
+    const { db, recharge, service } = makeService({
+      supplier_order_id: 'RG-1',
+      supplier_order_ids: ['RG-1', 'RG-2'],
+      supplier_status: 'pending',
+    });
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+    const send = (id: string, type: string) =>
+      service.handleWebhook(JSON.stringify({ type, id: `msg_${id}`, data: { order_id: id } }), {});
+
+    await send('RG-1', 'order.delivered');
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_status: 'pending' });
+
+    await send('RG-2', 'order.failed');
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_status: 'partially_delivered' });
+  });
+});
+
+describe('SupplierOrdersService customer notifications', () => {
+  it.each([['order.delivered', /delivered/i], ['order.failed', /refund/i]])('notifies once on %s', async (type, text) => {
+    const db = makeDb({ user_id: 'u1', supplier_order_id: 'RG-1', supplier_order_ids: ['RG-1'], supplier_status: 'pending' });
+    const recharge = makeRecharge();
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+    const notifyUser = vi.fn(async (_userId: string, _input: any) => undefined);
+    const service = new SupplierOrdersService(createFakeSupabase(db), recharge, { notifyUser } as any);
+
+    for (const id of ['m1', 'm2']) {
+      await service.handleWebhook(JSON.stringify({ type, id, data: { order_id: 'RG-1', failure_reason: 'internal supplier text' } }), {});
+    }
+
+    expect(notifyUser).toHaveBeenCalledTimes(1);
+    expect(notifyUser.mock.calls[0][0]).toBe('u1');
+    expect(notifyUser.mock.calls[0][1].message).toMatch(text);
+    expect(notifyUser.mock.calls[0][1].message).not.toContain('internal supplier text');
   });
 });

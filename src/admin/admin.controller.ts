@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  IsBoolean,
   IsIn,
   IsNumber,
   IsOptional,
@@ -25,14 +26,21 @@ import { Roles } from '../auth/roles.decorator.js';
 import { OrderService } from '../orders/orders.service.js';
 import { SupplierOrdersService } from '../pricing/supplier-orders.service.js';
 
-export class OrderActionDto {
+export class SupplierCheckDto {
+  /** Admin checked the supplier panel; skips the double top-up protection. */
+  @IsOptional()
+  @IsBoolean()
+  supplierChecked?: boolean;
+}
+
+export class OrderActionDto extends SupplierCheckDto {
   @IsOptional()
   @IsString()
   @MaxLength(500)
   reason?: string;
 }
 
-export class OrderRefundDto {
+export class OrderRefundDto extends SupplierCheckDto {
   /** Defaults to the full paid amount. */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
@@ -146,8 +154,11 @@ export class AdminOrderController {
   deliver(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Req() req: any,
+    @Body() body?: SupplierCheckDto,
   ) {
-    return this.orders.markDelivered(id, req.user.id);
+    return this.orders.markDelivered(id, req.user.id, {
+      supplierChecked: body?.supplierChecked,
+    });
   }
 
   /** Submit (or safely retry) the confirmed order to the supplier for auto top-up. */
@@ -172,7 +183,9 @@ export class AdminOrderController {
     @Req() req: any,
     @Body() body: OrderActionDto,
   ) {
-    return this.orders.markFailed(id, req.user.id, body.reason);
+    return this.orders.markFailed(id, req.user.id, body?.reason, {
+      supplierChecked: body?.supplierChecked,
+    });
   }
 
   /** Send a failed order to the supplier again (only if the old one failed). */
