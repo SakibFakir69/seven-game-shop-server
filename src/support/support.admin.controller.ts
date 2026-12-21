@@ -49,7 +49,7 @@ class AdminSupportQueryDto {
 
 @Controller('admin/support')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class AdminSupportController {
   constructor(private readonly support: SupportService) {}
 

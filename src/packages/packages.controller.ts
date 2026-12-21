@@ -21,7 +21,7 @@ import { ReorderPackagesDto } from './dto/reorder-packages.dto.js';
 
 @Controller('admin/packages')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class PackagesController {
   constructor(private readonly packagesService: PackagesService) {}
 
