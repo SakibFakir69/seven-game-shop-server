@@ -15,6 +15,7 @@ import { AuthGuard } from '@nestjs/passport';
 import { SupportService } from './support.service.js';
 import { CreateTicketDto } from './dto/create-ticket.dto.js';
 import { SendMessageDto } from './dto/send-message.dto.js';
+import { ThreadQueryDto } from './dto/thread-query.dto.js';
 import { TICKET_STATUSES } from './dto/reply-ticket.dto.js';
 
 class SupportQueryDto {
@@ -52,13 +53,20 @@ export class SupportController {
     });
   }
 
+  /** Tickets with a support reply the customer has not opened. */
+  @Get('unread-count')
+  async unread(@Req() req: any) {
+    return { unread_count: await this.support.unreadForCustomer(req.user.id) };
+  }
+
   /** Chat thread for one of the customer's tickets. */
   @Get(':id/messages')
   listMessages(
     @Req() req: any,
     @Param('id', new ParseUUIDPipe()) id: string,
+    @Query() query: ThreadQueryDto,
   ) {
-    return this.support.listMessages(req.user.id, id);
+    return this.support.listMessages(req.user.id, id, query.after);
   }
 
   /** Customer continues the conversation (reopens resolved/closed tickets). */

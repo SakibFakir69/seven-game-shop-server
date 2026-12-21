@@ -7,5 +7,6 @@ import { NotificationsService } from './notifications.service.js';
 @Module({
   controllers: [NotificationsController, CustomerNotificationsController],
   providers: [NotificationsService],
+  exports: [NotificationsService],
 })
 export class NotificationsModule {}
