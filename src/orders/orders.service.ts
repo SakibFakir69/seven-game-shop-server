@@ -94,11 +94,13 @@ interface ResolvedOrderProduct {
   username: string | null;
 }
 
+type OrderActorRole = 'admin' | 'super_admin' | 'customer' | 'system';
+
 interface AuditInput {
   orderId: string;
   action: string;
   actorId?: string | null;
-  actorRole?: 'admin' | 'customer' | 'system';
+  actorRole?: OrderActorRole;
   fromStatus?: string | null;
   toStatus?: string | null;
   metadata?: Record<string, unknown>;
@@ -736,7 +738,12 @@ export class OrderService {
     return null;
   }
 
-  private async holdTopUp(order: any, reason: string, adminId: string) {
+  private async holdTopUp(
+    order: any,
+    reason: string,
+    adminId: string,
+    actorRole: 'admin' | 'super_admin' = 'admin',
+  ) {
     const message = `Held: ${reason}. Submit it to the supplier manually, or mark it failed and refund it.`;
     const { data, error } = await this.supabase.client
       .from('orders')
@@ -753,7 +760,7 @@ export class OrderService {
       orderId: order.id,
       action: 'supplier_order_held',
       actorId: adminId,
-      actorRole: 'admin',
+      actorRole,
       metadata: { reason },
     });
     return {
@@ -766,7 +773,11 @@ export class OrderService {
    * Admin confirms the trxId is real against the bKash/Nagad statement.
    * Atomic: only an order whose payment was submitted can be confirmed.
    */
-  async confirm(id: string, adminId: string) {
+  async confirm(
+    id: string,
+    adminId: string,
+    actorRole: 'admin' | 'super_admin' = 'admin',
+  ) {
     const { data, error } = await this.supabase.client
       .from('orders')
       .update({
@@ -788,7 +799,7 @@ export class OrderService {
       orderId: id,
       action: 'payment_confirmed',
       actorId: adminId,
-      actorRole: 'admin',
+      actorRole,
       fromStatus: 'submitted',
       toStatus: 'confirmed',
       metadata: { paymentMethod: data.payment_method, trxId: data.payment_id },
@@ -808,9 +819,13 @@ export class OrderService {
       data.status === 'confirmed'
     ) {
       const holdReason = await this.topUpHoldReason(data);
-      if (holdReason) return this.holdTopUp(data, holdReason, adminId);
+      if (holdReason) return this.holdTopUp(data, holdReason, adminId, actorRole);
       try {
-        const result = await this.supplierOrders.submitForOrder(id, adminId);
+        const result = await this.supplierOrders.submitForOrder(
+          id,
+          adminId,
+          actorRole,
+        );
         supplierResult = result;
         if (result && typeof result === 'object' && 'order' in result) {
           const submittedOrder = (result as { order?: unknown }).order;
@@ -834,7 +849,12 @@ export class OrderService {
   }
 
   /** Admin rejects: trxId is fake/wrong/doesn't match the amount */
-  async reject(id: string, adminId: string, reason?: string) {
+  async reject(
+    id: string,
+    adminId: string,
+    reason?: string,
+    actorRole: 'admin' | 'super_admin' = 'admin',
+  ) {
     const existing = await this.getOne(id);
     const rejectionReason =
       reason?.trim() || 'Payment could not be verified';
@@ -863,7 +883,7 @@ export class OrderService {
       orderId: id,
       action: 'payment_rejected',
       actorId: adminId,
-      actorRole: 'admin',
+      actorRole,
       fromStatus: existing.status,
       toStatus: 'rejected',
       metadata: {
@@ -890,7 +910,16 @@ export class OrderService {
   }
 
   /** Admin has manually topped up the player's account -> mark delivered. */
-  async markDelivered(id: string, adminId: string, check: SupplierCheck = {}) {
+  async markDelivered(
+    id: string,
+    adminId: string,
+    check: SupplierCheck | 'admin' | 'super_admin' = {},
+    actorRole: 'admin' | 'super_admin' = 'admin',
+  ) {
+    const options: SupplierCheck =
+      typeof check === 'string' ? {} : check;
+    const effectiveRole =
+      typeof check === 'string' ? check : actorRole;
     const existing = await this.getOne(id);
     // An order failed by hand can still be delivered by the supplier.
     const correctsFailure =
@@ -900,7 +929,7 @@ export class OrderService {
     if (existing.status !== 'confirmed' && !correctsFailure) {
       throw new ConflictException('Payment must be confirmed first');
     }
-    assertSupplierSettled(existing, check, ['delivered']);
+    assertSupplierSettled(existing, options, ['delivered']);
 
     const now = new Date().toISOString();
     let query = this.updateUnchanged(existing, {
@@ -921,10 +950,10 @@ export class OrderService {
       orderId: id,
       action: 'order_delivered',
       actorId: adminId,
-      actorRole: 'admin',
+      actorRole: effectiveRole,
       fromStatus: existing.status,
       toStatus: 'delivered',
-      metadata: check.supplierChecked ? { supplierChecked: true } : {},
+      metadata: options.supplierChecked ? { supplierChecked: true } : {},
     });
     await this.notifyCustomer('delivered', data);
 
@@ -936,13 +965,18 @@ export class OrderService {
     id: string,
     adminId: string,
     reason?: string,
-    check: SupplierCheck = {},
+    check: SupplierCheck | 'admin' | 'super_admin' = {},
+    actorRole: 'admin' | 'super_admin' = 'admin',
   ) {
+    const options: SupplierCheck =
+      typeof check === 'string' ? {} : check;
+    const effectiveRole =
+      typeof check === 'string' ? check : actorRole;
     const existing = await this.getOne(id);
     if (existing.status !== 'confirmed') {
       throw new ConflictException('Payment must be confirmed first');
     }
-    assertSupplierSettled(existing, check);
+    assertSupplierSettled(existing, options);
     const failureReason = reason?.trim() || 'Could not complete top-up';
     const notes = {
       ...parseNotes(existing.notes),
@@ -969,12 +1003,12 @@ export class OrderService {
       orderId: id,
       action: 'order_failed',
       actorId: adminId,
-      actorRole: 'admin',
+      actorRole: effectiveRole,
       fromStatus: 'confirmed',
       toStatus: 'failed',
       metadata: {
         reason: failureReason,
-        ...(check.supplierChecked ? { supplierChecked: true } : {}),
+        ...(options.supplierChecked ? { supplierChecked: true } : {}),
       },
     });
     await this.notifyCustomer('failed', data);
@@ -990,6 +1024,7 @@ export class OrderService {
     id: string,
     adminId: string,
     input: SupplierCheck & { amount?: number; reference?: string } = {},
+    actorRole: 'admin' | 'super_admin' = 'admin',
   ) {
     const existing = await this.getOne(id);
     if (existing.status !== 'failed') {
@@ -1026,7 +1061,7 @@ export class OrderService {
       orderId: id,
       action: 'order_refunded',
       actorId: adminId,
-      actorRole: 'admin',
+      actorRole,
       fromStatus: 'failed',
       toStatus: 'failed',
       metadata: {

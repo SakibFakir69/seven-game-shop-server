@@ -136,6 +136,20 @@ describe('SupplierOrdersService.submitForOrder', () => {
     expect(db.order_audit_logs.some((log) => log.action === 'supplier_order_submitted')).toBe(true);
   });
 
+  it('attributes supplier submission to a super admin', async () => {
+    const { db, recharge, service } = makeService();
+    recharge.createOrder.mockResolvedValue({
+      order_id: 'RG-ORDER-3',
+      status: 'pending',
+    });
+
+    await service.submitForOrder('order-1', 'super-1', 'super_admin');
+
+    expect(db.order_audit_logs).toMatchObject([
+      { action: 'supplier_order_submitted', actor_id: 'super-1', actor_role: 'super_admin' },
+    ]);
+  });
+
   it('completes the local order immediately when the supplier reports delivered', async () => {
     const { db, recharge, service } = makeService();
     recharge.createOrder.mockResolvedValue({
@@ -275,6 +289,21 @@ describe('SupplierOrdersService.syncOrderStatus', () => {
     expect(db.orders[0].status).toBe('delivered');
     expect(db.orders[0].supplier_delivery_note).toBe('Done');
     expect(db.order_audit_logs.some((log) => log.action === 'supplier_order_delivered')).toBe(true);
+  });
+
+  it('attributes a status-synced delivery to a super admin', async () => {
+    const { db, recharge, service } = makeService({
+      supplier_order_id: 'RG-1',
+      supplier_order_ids: ['RG-1'],
+      supplier_status: 'pending',
+    });
+    recharge.getOrder.mockResolvedValue({ order_id: 'RG-1', status: 'delivered' });
+
+    await service.syncOrderStatus('order-1', 'super-1', 'super_admin');
+
+    expect(db.order_audit_logs).toMatchObject([
+      { action: 'supplier_order_delivered', actor_id: 'super-1', actor_role: 'super_admin' },
+    ]);
   });
 
   it('keeps confirmed orders pending while supplier status is pending', async () => {
@@ -456,6 +485,19 @@ describe('SupplierOrdersService failed orders', () => {
       supplier_attempt: 2,
       refund_status: 'none',
     });
+  });
+
+  it('attributes a retry to a super admin', async () => {
+    const { db, recharge, service } = makeService(failed);
+    recharge.getOrder.mockResolvedValue({ order_id: 'RG-1', status: 'failed' });
+    recharge.createOrder.mockResolvedValue({ order_id: 'RG-2', status: 'pending' });
+
+    await service.retryFailedOrder('order-1', 'super-1', 'super_admin');
+
+    expect(db.order_audit_logs).toMatchObject([
+      { action: 'supplier_order_retried', actor_id: 'super-1', actor_role: 'super_admin' },
+      { action: 'supplier_order_submitted', actor_id: 'super-1', actor_role: 'super_admin' },
+    ]);
   });
 
   it('reuses the buyer_ref when no supplier order was ever recorded', async () => {

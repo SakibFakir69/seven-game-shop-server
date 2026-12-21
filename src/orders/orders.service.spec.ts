@@ -264,6 +264,18 @@ describe('OrderService refunds', () => {
     await expect(service.markRefunded('order-1', 'admin-1', {})).rejects.toMatchObject({ status: 409 });
   });
 
+  it('attributes failures and refunds to a super admin', async () => {
+    const { db, service } = build({ status: 'confirmed', refund_status: 'none' });
+
+    await service.markFailed('order-1', 'super-1', 'No stock', {}, 'super_admin');
+    await service.markRefunded('order-1', 'super-1', {}, 'super_admin');
+
+    expect(db.order_audit_logs).toMatchObject([
+      { action: 'order_failed', actor_id: 'super-1', actor_role: 'super_admin' },
+      { action: 'order_refunded', actor_id: 'super-1', actor_role: 'super_admin' },
+    ]);
+  });
+
   it('rejects a refund larger than the paid amount', async () => {
     const { service } = build();
     await expect(service.markRefunded('order-1', 'admin-1', { amount: 101 })).rejects.toMatchObject({ status: 400 });
@@ -323,6 +335,14 @@ describe('OrderService manual changes during a supplier order', () => {
     const { order, service } = build();
     await service.markDelivered('order-1', 'admin-1');
     expect(order.status).toBe('delivered');
+  });
+
+  it('attributes manual delivery to a super admin', async () => {
+    const { db, service } = build();
+    await service.markDelivered('order-1', 'super-1', {}, 'super_admin');
+    expect(db.order_audit_logs).toMatchObject([
+      { action: 'order_delivered', actor_id: 'super-1', actor_role: 'super_admin' },
+    ]);
   });
 
   it('can correct a failed order that the supplier delivered', async () => {
@@ -392,6 +412,22 @@ describe('OrderService.confirm price check', () => {
     const { service, submitForOrder } = build(options);
     await service.confirm('order-1', 'admin-1');
     expect(submitForOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('attributes confirmation, top-up and holds to a super admin', async () => {
+    const ok = build();
+    await ok.service.confirm('order-1', 'super-1', 'super_admin');
+    expect(ok.submitForOrder).toHaveBeenCalledWith('order-1', 'super-1', 'super_admin');
+    expect(ok.db.order_audit_logs).toMatchObject([
+      { action: 'payment_confirmed', actor_id: 'super-1', actor_role: 'super_admin' },
+    ]);
+
+    const held = build({ pkg: { is_active: false } });
+    await held.service.confirm('order-1', 'super-1', 'super_admin');
+    expect(held.db.order_audit_logs).toMatchObject([
+      { action: 'payment_confirmed', actor_id: 'super-1', actor_role: 'super_admin' },
+      { action: 'supplier_order_held', actor_id: 'super-1', actor_role: 'super_admin' },
+    ]);
   });
 });
 

@@ -19,11 +19,13 @@ import {
   type RechargeGamesOrder,
 } from './rechargegames.client.js';
 
+type SupplierActorRole = 'admin' | 'super_admin' | 'customer' | 'system';
+
 interface SupplierAuditInput {
   orderId: string;
   action: string;
   actorId?: string | null;
-  actorRole?: 'admin' | 'customer' | 'system';
+  actorRole?: SupplierActorRole;
   fromStatus?: string | null;
   toStatus?: string | null;
   metadata?: Record<string, unknown>;
@@ -217,7 +219,11 @@ export class SupplierOrdersService {
    * supplier order already exists this is a no-op, and buyer_ref is stable per
    * attempt so a retry after a timeout returns the existing supplier order.
    */
-  async submitForOrder(orderId: string, actorId?: string | null) {
+  async submitForOrder(
+    orderId: string,
+    actorId?: string | null,
+    actorRole?: SupplierActorRole,
+  ) {
     const order = await this.loadOrder(orderId);
 
     if (order.supplier_order_id) {
@@ -312,7 +318,7 @@ export class SupplierOrdersService {
         orderId: order.id,
         action: 'supplier_order_failed',
         actorId: actorId ?? null,
-        actorRole: actorId ? 'admin' : 'system',
+        actorRole: actorRole ?? (actorId ? 'admin' : 'system'),
         metadata: {
           stage: 'submit',
           error: message,
@@ -338,7 +344,7 @@ export class SupplierOrdersService {
         orderId: order.id,
         action: 'supplier_order_failed',
         actorId: actorId ?? null,
-        actorRole: actorId ? 'admin' : 'system',
+        actorRole: actorRole ?? (actorId ? 'admin' : 'system'),
         metadata: { stage: 'submit', error: message, errors: parsed.errors },
       });
       throw new BadRequestException(`RechargeGames order failed: ${message}`);
@@ -404,7 +410,7 @@ export class SupplierOrdersService {
       orderId: order.id,
       action: 'supplier_order_submitted',
       actorId: actorId ?? null,
-      actorRole: actorId ? 'admin' : 'system',
+      actorRole: actorRole ?? (actorId ? 'admin' : 'system'),
       metadata: {
         supplierOrderIds,
         supplierStatus,
@@ -423,14 +429,14 @@ export class SupplierOrdersService {
         updated,
         'delivered',
         supplierOrders[0],
-        { source: 'submit_response' },
+        { source: 'submit_response', actorId, actorRole },
       );
     } else if (supplierStatus === 'failed') {
       updated = await this.applyFinalSupplierState(
         updated,
         'failed',
         supplierOrders[0],
-        { source: 'submit_response' },
+        { source: 'submit_response', actorId, actorRole },
       );
     }
 
@@ -606,7 +612,11 @@ export class SupplierOrdersService {
     order: any,
     finalStatus: 'delivered' | 'failed',
     data: Partial<RechargeGamesOrder> | null | undefined,
-    options: { actorId?: string | null; source?: string } = {},
+    options: {
+      actorId?: string | null;
+      source?: string;
+      actorRole?: SupplierActorRole;
+    } = {},
   ): Promise<any> {
     const now = new Date().toISOString();
 
@@ -658,7 +668,8 @@ export class SupplierOrdersService {
           orderId: order.id,
           action: 'supplier_order_delivered',
           actorId: options.actorId ?? null,
-          actorRole: options.actorId ? 'admin' : 'system',
+          actorRole:
+            options.actorRole ?? (options.actorId ? 'admin' : 'system'),
           fromStatus,
           toStatus: updated?.status ?? fromStatus,
           metadata: {
@@ -678,7 +689,8 @@ export class SupplierOrdersService {
           orderId: order.id,
           action: 'supplier_order_delivered_conflict',
           actorId: options.actorId ?? null,
-          actorRole: options.actorId ? 'admin' : 'system',
+          actorRole:
+            options.actorRole ?? (options.actorId ? 'admin' : 'system'),
           fromStatus,
           toStatus: fromStatus,
           metadata: {
@@ -738,7 +750,8 @@ export class SupplierOrdersService {
         orderId: order.id,
         action: 'supplier_order_failed',
         actorId: options.actorId ?? null,
-        actorRole: options.actorId ? 'admin' : 'system',
+        actorRole:
+          options.actorRole ?? (options.actorId ? 'admin' : 'system'),
         fromStatus,
         toStatus: updated?.status ?? fromStatus,
         metadata: {
@@ -757,7 +770,8 @@ export class SupplierOrdersService {
         orderId: order.id,
         action: 'supplier_order_failed_conflict',
         actorId: options.actorId ?? null,
-        actorRole: options.actorId ? 'admin' : 'system',
+        actorRole:
+          options.actorRole ?? (options.actorId ? 'admin' : 'system'),
         fromStatus,
         toStatus: fromStatus,
         metadata: {
@@ -954,7 +968,11 @@ export class SupplierOrdersService {
    * confirm that every earlier part failed, so a player is never topped up
    * twice.
    */
-  async retryFailedOrder(orderId: string, actorId: string) {
+  async retryFailedOrder(
+    orderId: string,
+    actorId: string,
+    actorRole?: SupplierActorRole,
+  ) {
     const order = await this.loadOrder(orderId);
     if (order.status !== 'failed') {
       throw new ConflictException('Only failed orders can be retried.');
@@ -1026,7 +1044,7 @@ export class SupplierOrdersService {
       orderId: order.id,
       action: 'supplier_order_retried',
       actorId,
-      actorRole: 'admin',
+      actorRole: actorRole ?? 'admin',
       fromStatus: 'failed',
       toStatus: 'confirmed',
       metadata: {
@@ -1036,11 +1054,15 @@ export class SupplierOrdersService {
       },
     });
 
-    return this.submitForOrder(order.id, actorId);
+    return this.submitForOrder(order.id, actorId, actorRole);
   }
 
   /** Poll RechargeGames for the latest status (webhook safety net / retry). */
-  async syncOrderStatus(orderId: string, actorId?: string | null) {
+  async syncOrderStatus(
+    orderId: string,
+    actorId?: string | null,
+    actorRole?: SupplierActorRole,
+  ) {
     const order = await this.loadOrder(orderId);
     const ids = asOrderIds(order);
     if (ids.length === 0) {
@@ -1087,12 +1109,14 @@ export class SupplierOrdersService {
     if (allDelivered) {
       return this.applyFinalSupplierState(order, 'delivered', parts[0], {
         actorId,
+        actorRole,
         source: 'status_sync',
       });
     }
     if (allFailed) {
       return this.applyFinalSupplierState(order, 'failed', parts[0], {
         actorId,
+        actorRole,
         source: 'status_sync',
       });
     }
@@ -1136,7 +1160,7 @@ export class SupplierOrdersService {
         orderId: order.id,
         action: 'supplier_order_synced',
         actorId: actorId ?? null,
-        actorRole: actorId ? 'admin' : 'system',
+        actorRole: actorRole ?? (actorId ? 'admin' : 'system'),
         fromStatus: order.status,
         toStatus: updated?.status ?? order.status,
         metadata: {

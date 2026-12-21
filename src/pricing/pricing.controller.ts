@@ -34,7 +34,7 @@ function actorFrom(req: any): PricingActor {
 
 @Controller('admin/pricing')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class PricingController {
   constructor(private readonly pricing: PricingService) {}
 
