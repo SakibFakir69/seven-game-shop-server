@@ -47,6 +47,8 @@ export interface SyncSummary {
   packagesUnchanged: number;
   packagesDiscontinued: number;
   packagesOutOfStock: number;
+  /** Manual packages switched off because the new cost exceeds their price. */
+  packagesBelowCost: number;
   errors: string[];
 }
 
@@ -74,6 +76,29 @@ interface PricingHistoryInput {
 
 const SUPPLIER_SLUG = 'rechargegames';
 const MAX_PRICE = 10_000_000;
+
+/**
+ * True when a cost increase makes a live MANUAL package sell at a loss.
+ * Packages already priced below cost are left alone: that was a choice.
+ */
+function fallsBelowCost(
+  pkg: any,
+  oldCost: number,
+  newCost: number | null,
+): boolean {
+  if (pkg.pricing_mode !== 'MANUAL' || pkg.is_active === false) return false;
+  const selling = numericOrNull(pkg.selling_price) ?? 0;
+  return newCost !== null && selling >= oldCost && selling < newCost;
+}
+
+/** Never falls back to another category: that would relink the wrong game. */
+function findCategory(
+  catalog: RechargeGamesCatalog,
+  slug: string,
+): RechargeGamesCategory | undefined {
+  const wanted = slug.toLowerCase();
+  return catalog.categories.find((c) => c.slug.toLowerCase() === wanted);
+}
 
 @Injectable()
 export class PricingService {
@@ -498,6 +523,12 @@ export class PricingService {
         recalculated += 1;
       }
 
+      const belowCost = fallsBelowCost(pkg, oldPrice, cost);
+      if (belowCost) {
+        update.is_active = false;
+        update.is_published = false;
+      }
+
       const changed =
         !nearlyEqual(oldSelling, newSelling) ||
         (cost !== null && !nearlyEqual(oldPrice, cost)) ||
@@ -510,6 +541,9 @@ export class PricingService {
         .update(update)
         .eq('id', pkg.id);
       if (updateError) this.fail('Recalculate package pricing', updateError);
+      if (belowCost) {
+        await this.logBelowCost(pkg, oldPrice, cost, 'admin', actor);
+      }
 
       if (mode === 'AUTO' && !nearlyEqual(oldSelling, newSelling)) {
         await this.logHistory({
@@ -533,6 +567,29 @@ export class PricingService {
       }
     }
     return recalculated;
+  }
+
+  private async logBelowCost(
+    pkg: any,
+    oldCost: number,
+    newCost: number | null,
+    source: 'admin' | 'supplier_sync',
+    actor?: PricingActor | null,
+  ): Promise<void> {
+    await this.logHistory({
+      gameId: pkg.game_id,
+      packageId: pkg.id,
+      supplierId: pkg.supplier_id ?? null,
+      action: 'package_deactivated_below_cost',
+      source,
+      actorId: this.actorId(actor),
+      oldValues: { price: oldCost, isActive: true },
+      newValues: { price: newCost, isActive: false },
+      metadata: {
+        packageName: pkg.name,
+        sellingPrice: numericOrNull(pkg.selling_price),
+      },
+    });
   }
 
   async updatePackagePricing(
@@ -582,7 +639,18 @@ export class PricingService {
       }
     }
 
-    if (targetMode === 'AUTO') {
+    // Switching a package off must work even when its price cannot be
+    // calculated, otherwise a misconfigured package can never be hidden.
+    const switchingOff =
+      dto.isActive === false ||
+      (dto.isActive === undefined && dto.isPublished === false);
+    const keepsMode = targetMode === (pkg.pricing_mode ?? 'AUTO');
+    const cannotCalculate =
+      supplierPrice === null || rate === null || margin === null;
+
+    if (targetMode === 'AUTO' && switchingOff && keepsMode && cannotCalculate) {
+      // Leave the stored price as it is.
+    } else if (targetMode === 'AUTO') {
       if (supplierPrice === null) {
         throw new BadRequestException(
           'Auto Calculate requires a supplier product with a supplier price. Use Manual Override instead.',
@@ -786,6 +854,15 @@ export class PricingService {
     const now = new Date().toISOString();
     let localGame = game;
 
+    const products = this.normalizeProducts(category, summary.errors);
+    if (localGame && products.length === 0) {
+      // More likely a supplier glitch than every package being withdrawn.
+      summary.errors.push(
+        `Supplier returned no products for ${localGame.slug}; packages were left unchanged.`,
+      );
+      return;
+    }
+
     if (!localGame) {
       const slug = String(category.slug)
         .toLowerCase()
@@ -889,8 +966,6 @@ export class PricingService {
     const defaultMode: PricingMode =
       localGame.pricing_mode === 'MANUAL' ? 'MANUAL' : 'AUTO';
 
-    const products = this.normalizeProducts(category, summary.errors);
-
     const { data: existingPackages, error: packagesError } =
       await this.supabase.client
         .from('packages')
@@ -968,6 +1043,12 @@ export class PricingService {
           update.exchange_rate = rate;
         }
 
+        const belowCost = fallsBelowCost(existing, oldCost, cost);
+        if (belowCost) {
+          update.is_active = false;
+          update.is_published = false;
+        }
+
         const supplierPriceChanged =
           oldSupplierPrice === null ||
           !nearlyEqual(oldSupplierPrice, product.price);
@@ -995,6 +1076,16 @@ export class PricingService {
           }
           summary.packagesUpdated += 1;
           byKey.set(product.key, { ...existing, ...update });
+          if (belowCost) {
+            summary.packagesBelowCost += 1;
+            await this.logBelowCost(
+              existing,
+              oldCost,
+              cost,
+              'supplier_sync',
+              actor,
+            );
+          }
         } else {
           // Keep last_seen/synced fresh without touching price columns.
           await this.supabase.client
@@ -1148,16 +1239,39 @@ export class PricingService {
     // Products previously synced for this game but absent from the latest
     // catalog are discontinued. We only flag availability; manual prices and
     // activation flags are left intact.
-    for (const pkg of (existingPackages ?? []) as any[]) {
+    await this.discontinuePackages(
+      ((existingPackages ?? []) as any[]).filter(
+        (pkg) => !seenKeys.has(pkg.supplier_product_key),
+      ),
+      supplier,
+      actor,
+      summary,
+    );
+
+    summary.packagesOutOfStock += products.filter((p) => p.outOfStock).length;
+    await this.supabase.client
+      .from('games')
+      .update({ supplier_synced_at: now })
+      .eq('id', localGame.id);
+  }
+
+  /** Flag supplier-linked packages that are gone from the catalog. */
+  private async discontinuePackages(
+    packages: any[],
+    supplier: any,
+    actor: PricingActor | null | undefined,
+    summary: SyncSummary,
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    for (const pkg of packages) {
       if (
         pkg.supplier_id !== supplier.id ||
         !pkg.supplier_product_key ||
-        seenKeys.has(pkg.supplier_product_key)
+        pkg.supplier_available === false
       ) {
         continue;
       }
-      if (pkg.supplier_available === false) continue;
-      const { error: discontinueError } = await this.supabase.client
+      const { error } = await this.supabase.client
         .from('packages')
         .update({
           supplier_available: false,
@@ -1165,15 +1279,15 @@ export class PricingService {
           updated_at: now,
         })
         .eq('id', pkg.id);
-      if (discontinueError) {
+      if (error) {
         summary.errors.push(
-          `Could not mark ${pkg.name} discontinued: ${discontinueError.message}`,
+          `Could not mark ${pkg.name} discontinued: ${error.message}`,
         );
         continue;
       }
       summary.packagesDiscontinued += 1;
       await this.logHistory({
-        gameId: localGame.id,
+        gameId: pkg.game_id,
         packageId: pkg.id,
         supplierId: supplier.id,
         action: 'package_discontinued',
@@ -1187,12 +1301,6 @@ export class PricingService {
         },
       });
     }
-
-    summary.packagesOutOfStock += products.filter((p) => p.outOfStock).length;
-    await this.supabase.client
-      .from('games')
-      .update({ supplier_synced_at: now })
-      .eq('id', localGame.id);
   }
 
   async syncSupplier(dto: SyncSupplierDto, actor?: PricingActor | null) {
@@ -1212,6 +1320,7 @@ export class PricingService {
       packagesUnchanged: 0,
       packagesDiscontinued: 0,
       packagesOutOfStock: 0,
+      packagesBelowCost: 0,
       errors: [],
     };
 
@@ -1220,9 +1329,7 @@ export class PricingService {
         const game = await this.fetchGameRow(dto.gameId);
         const supplierSlug = game.supplier_game_slug || game.slug;
         const catalog = await this.recharge.fetchGame(supplierSlug, true);
-        const category =
-          catalog.categories.find((c) => c.slug === supplierSlug) ??
-          catalog.categories[0];
+        const category = findCategory(catalog, supplierSlug);
         if (!category) {
           throw new BadRequestException(
             `Supplier catalog has no products for "${supplierSlug}".`,
@@ -1256,9 +1363,7 @@ export class PricingService {
         if (localGame) {
           const supplierSlug = localGame.supplier_game_slug || localGame.slug;
           const catalog = await this.recharge.fetchGame(supplierSlug, true);
-          const category =
-            catalog.categories.find((c) => c.slug === supplierSlug) ??
-            catalog.categories[0];
+          const category = findCategory(catalog, supplierSlug);
           if (!category) {
             throw new BadRequestException(
               `Supplier catalog has no products for "${supplierSlug}".`,
@@ -1274,9 +1379,7 @@ export class PricingService {
           );
         } else {
           const catalog = await this.recharge.fetchGame(slug, true);
-          const category =
-            catalog.categories.find((c) => c.slug === slug) ??
-            catalog.categories[0];
+          const category = findCategory(catalog, slug);
           if (!category) {
             throw new NotFoundException(
               `No local game or supplier catalog entry found for "${slug}".`,
@@ -1293,23 +1396,69 @@ export class PricingService {
         }
       } else {
         const catalog = await this.recharge.fetchCatalog(true);
+        if (catalog.categories.length === 0) {
+          throw new BadRequestException(
+            'Supplier returned an empty catalog; nothing was changed.',
+          );
+        }
         const { data: games, error: gamesError } = await this.supabase.client
           .from('games')
           .select('*');
         if (gamesError) this.fail('Load games for sync', gamesError);
         const gameList = (games ?? []) as any[];
         for (const category of catalog.categories) {
-          const localGame =
-            gameList.find(
-              (g) =>
-                (g.supplier_id === supplier.id &&
-                  g.supplier_game_slug === category.slug) ||
-                g.slug === category.slug,
-            ) ?? null;
+          const categorySlug = category.slug.toLowerCase();
+          const linked = gameList.find(
+            (g) =>
+              g.supplier_id === supplier.id &&
+              g.supplier_game_slug?.toLowerCase() === categorySlug,
+          );
+          const sameSlug = gameList.find((g) => g.slug === categorySlug);
+          if (
+            !linked &&
+            sameSlug?.supplier_id === supplier.id &&
+            sameSlug.supplier_game_slug
+          ) {
+            summary.errors.push(
+              `Skipped ${category.slug}: the local game is linked to supplier game ${sameSlug.supplier_game_slug}.`,
+            );
+            continue;
+          }
+          const localGame = linked ?? sameSlug ?? null;
           await this.syncCategory(
             localGame,
             category,
             catalog.currency,
+            supplier,
+            actor,
+            summary,
+          );
+        }
+
+        // Games the supplier dropped completely never reach syncCategory.
+        const catalogSlugs = new Set(
+          catalog.categories.map((c) => c.slug.toLowerCase()),
+        );
+        for (const game of gameList) {
+          if (
+            game.supplier_id !== supplier.id ||
+            !game.supplier_game_slug ||
+            catalogSlugs.has(game.supplier_game_slug.toLowerCase())
+          ) {
+            continue;
+          }
+          const { data: packages, error } = await this.supabase.client
+            .from('packages')
+            .select('*')
+            .eq('game_id', game.id);
+          if (error) {
+            summary.errors.push(
+              `Could not load packages for ${game.slug}: ${error.message}`,
+            );
+            continue;
+          }
+          await this.discontinuePackages(
+            packages ?? [],
             supplier,
             actor,
             summary,

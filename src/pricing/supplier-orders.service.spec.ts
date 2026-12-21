@@ -1,18 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { SupabaseService } from '../supabase/supabase.service.js';
+import { createFakeSupabase, type Row } from '../testing/fake-supabase.js';
 import { RechargeGamesClient } from './rechargegames.client.js';
 import { SupplierOrdersService } from './supplier-orders.service.js';
 
-type Row = Record<string, any>;
-
-interface FakeDb {
+type FakeDb = {
   suppliers: Row[];
   orders: Row[];
   packages: Row[];
   order_audit_logs: Row[];
   supplier_webhook_events: Row[];
-}
+};
 
 function makeDb(orderOverrides: Row = {}): FakeDb {
   return {
@@ -35,6 +33,9 @@ function makeDb(orderOverrides: Row = {}): FakeDb {
         supplier_status: null,
         supplier_submitted_at: null,
         supplier_updated_at: null,
+        supplier_failed_parts: 0,
+        supplier_attempt: 1,
+        refund_status: 'none',
         created_at: '2026-12-20T00:00:00.000Z',
         updated_at: '2026-12-20T00:00:00.000Z',
         ...orderOverrides,
@@ -52,117 +53,6 @@ function makeDb(orderOverrides: Row = {}): FakeDb {
   };
 }
 
-function createSupabase(db: FakeDb): SupabaseService {
-  function from(table: keyof FakeDb) {
-    let mode: 'select' | 'insert' | 'update' = 'select';
-    let payload: Row | Row[] | null = null;
-    const filters: Array<{ column: string; value: any; op: 'eq' | 'in' | 'contains' }> = [];
-    let limitCount: number | null = null;
-
-    const tableRows = (): Row[] => db[table];
-
-    const matches = (row: Row) =>
-      filters.every((filter) => {
-        const value = row[filter.column];
-        if (filter.op === 'eq') return value === filter.value;
-        if (filter.op === 'in') return Array.isArray(filter.value) && filter.value.includes(value);
-        if (filter.op === 'contains') {
-          if (!Array.isArray(value)) return false;
-          return (filter.value as unknown[]).every((item) => value.includes(item));
-        }
-        return false;
-      });
-
-    const execute = (): { data: any; error: any } => {
-      if (mode === 'insert') {
-        const items = Array.isArray(payload) ? payload : [payload ?? {}];
-        if (table === 'supplier_webhook_events') {
-          for (const item of items) {
-            if (db.supplier_webhook_events.some((row) => row.id === item.id)) {
-              return {
-                data: null,
-                error: { code: '23505', message: 'duplicate key value violates unique constraint' },
-              };
-            }
-          }
-        }
-        const inserted = items.map((item) => ({ ...item }));
-        tableRows().push(...inserted);
-        return { data: inserted, error: null };
-      }
-      if (mode === 'update') {
-        const updated: Row[] = [];
-        for (const row of tableRows()) {
-          if (!matches(row)) continue;
-          Object.assign(row, payload as Row);
-          updated.push(row);
-        }
-        return { data: updated, error: null };
-      }
-      let result = tableRows().filter(matches).map((row) => ({ ...row }));
-      if (limitCount !== null) result = result.slice(0, limitCount);
-      return { data: result, error: null };
-    };
-
-    const chain: any = {
-      select: () => chain,
-      insert: (rows: Row | Row[]) => {
-        mode = 'insert';
-        payload = rows;
-        return chain;
-      },
-      update: (patch: Row) => {
-        mode = 'update';
-        payload = patch;
-        return chain;
-      },
-      eq: (column: string, value: any) => {
-        filters.push({ column, value, op: 'eq' });
-        return chain;
-      },
-      in: (column: string, value: any[]) => {
-        filters.push({ column, value, op: 'in' });
-        return chain;
-      },
-      contains: (column: string, value: any[]) => {
-        filters.push({ column, value, op: 'contains' });
-        return chain;
-      },
-      filter: (column: string, operator: string, value: any) => {
-        if (operator === 'cs') {
-          const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-          filters.push({
-            column,
-            value: Array.isArray(parsed) ? parsed : [parsed],
-            op: 'contains',
-          });
-        }
-        return chain;
-      },
-      limit: (count: number) => {
-        limitCount = count;
-        return chain;
-      },
-      maybeSingle: async () => {
-        const result = execute();
-        if (result.error) return result;
-        return { data: Array.isArray(result.data) ? result.data[0] ?? null : result.data, error: null };
-      },
-      single: async () => {
-        const result = execute();
-        if (result.error) return result;
-        const row = Array.isArray(result.data) ? result.data[0] ?? null : result.data;
-        return row ? { data: row, error: null } : { data: null, error: { message: 'No rows found' } };
-      },
-      // oxlint-disable-next-line unicorn/no-thenable -- emulate Supabase's thenable query builder
-      then: (onFulfilled: any, onRejected: any) => Promise.resolve(execute()).then(onFulfilled, onRejected),
-    };
-    return chain;
-  }
-
-  return { client: { from } } as unknown as SupabaseService;
-}
-
 function makeRecharge(overrides: Partial<RechargeGamesClient> = {}) {
   return {
     isConfigured: vi.fn(() => true),
@@ -177,10 +67,13 @@ function makeRecharge(overrides: Partial<RechargeGamesClient> = {}) {
   };
 }
 
-function makeService(orderOverrides: Row = {}) {
+function makeService(
+  orderOverrides: Row = {},
+  options: Parameters<typeof createFakeSupabase>[1] = {},
+) {
   const db = makeDb(orderOverrides);
   const recharge = makeRecharge();
-  const service = new SupplierOrdersService(createSupabase(db), recharge);
+  const service = new SupplierOrdersService(createFakeSupabase(db, options), recharge);
   return { db, recharge, service };
 }
 
@@ -409,5 +302,192 @@ describe('SupplierOrdersService.syncOrderStatus', () => {
     });
     (unconfigured.recharge.isConfigured as any).mockReturnValue(false);
     await expect(unconfigured.service.syncOrderStatus('order-1')).rejects.toThrow(/not configured/i);
+  });
+});
+
+describe('SupplierOrdersService lost webhook recovery', () => {
+  const event = (id: string, orderId = 'RG-1', type = 'order.delivered') =>
+    JSON.stringify({ type, id, data: { order_id: orderId } });
+
+  it('processes a redelivered event when the first order update failed', async () => {
+    let failing = true;
+    const { db, recharge, service } = makeService(
+      { supplier_order_id: 'RG-1', supplier_order_ids: ['RG-1'], supplier_status: 'pending' },
+      { failOn: (table, mode) => failing && table === 'orders' && mode === 'update' },
+    );
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+
+    await expect(service.handleWebhook(event('msg_1'), {})).rejects.toMatchObject({ status: 503 });
+    expect(db.orders[0].status).toBe('confirmed');
+
+    failing = false;
+    await expect(service.handleWebhook(event('msg_1'), {})).resolves.toMatchObject({ processed: true });
+    expect(db.orders[0].status).toBe('delivered');
+    expect(db.supplier_webhook_events[0].processed_at).toBeTruthy();
+  });
+
+  it('asks the supplier to retry when the event cannot be recorded', async () => {
+    const { recharge, service } = makeService(
+      { supplier_order_id: 'RG-1', supplier_order_ids: ['RG-1'] },
+      { failOn: (table, mode) => table === 'supplier_webhook_events' && mode === 'insert' },
+    );
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+
+    await expect(service.handleWebhook(event('msg_1'), {})).rejects.toMatchObject({ status: 503 });
+  });
+
+  it('applies a webhook that arrived before the supplier order id was saved', async () => {
+    const { db, recharge, service } = makeService();
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+    recharge.createOrder.mockImplementation(async () => {
+      await service.handleWebhook(event('msg_early'), {});
+      return { order_id: 'RG-1', status: 'pending' };
+    });
+
+    const result = await service.submitForOrder('order-1');
+
+    expect(db.orders[0].status).toBe('delivered');
+    expect(result.order.status).toBe('delivered');
+    expect(db.supplier_webhook_events[0]).toMatchObject({ order_id: 'order-1' });
+    expect(db.supplier_webhook_events[0].processed_at).toBeTruthy();
+  });
+});
+
+describe('SupplierOrdersService partially created supplier orders', () => {
+  const partial = (status: string) => ({
+    results: [
+      { part: 1, order: { order_id: 'RG-1', status } },
+      { part: 2, error: { code: 'out_of_stock', message: 'Out of stock' } },
+    ],
+    summary: { created: 1, failed: 1 },
+  });
+
+  it('does not deliver on submit when one part was never created', async () => {
+    const { db, recharge, service } = makeService();
+    recharge.createOrder.mockResolvedValue(partial('delivered'));
+
+    const result = await service.submitForOrder('order-1');
+
+    expect(result.supplierStatus).toBe('partially_delivered');
+    expect(db.orders[0]).toMatchObject({
+      status: 'confirmed',
+      supplier_status: 'partially_delivered',
+      supplier_failed_parts: 1,
+      supplier_failure_reason: 'Out of stock',
+    });
+  });
+
+  it('does not deliver on webhook when one part was never created', async () => {
+    const { db, recharge, service } = makeService();
+    recharge.createOrder.mockResolvedValue(partial('pending'));
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+    await service.submitForOrder('order-1');
+
+    await service.handleWebhook(
+      JSON.stringify({ type: 'order.delivered', id: 'msg_1', data: { order_id: 'RG-1' } }),
+      {},
+    );
+
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_status: 'partially_delivered' });
+  });
+
+  it('does not deliver on status sync when one part was never created', async () => {
+    const { db, recharge, service } = makeService({
+      supplier_order_id: 'RG-1',
+      supplier_order_ids: ['RG-1'],
+      supplier_failed_parts: 1,
+      supplier_failure_reason: 'Out of stock',
+    });
+    recharge.getOrder.mockResolvedValue({ order_id: 'RG-1', status: 'delivered' });
+
+    await service.syncOrderStatus('order-1');
+
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_status: 'partially_delivered' });
+  });
+
+  it('does not deliver on status sync when a part could not be fetched', async () => {
+    const { db, recharge, service } = makeService({
+      supplier_order_id: 'RG-1',
+      supplier_order_ids: ['RG-1', 'RG-2'],
+    });
+    recharge.getOrder.mockImplementation(async (id: string) => {
+      if (id === 'RG-2') throw new Error('timeout');
+      return { order_id: id, status: 'delivered' };
+    });
+
+    await service.syncOrderStatus('order-1');
+
+    expect(db.orders[0]).toMatchObject({ status: 'confirmed', supplier_status: 'pending' });
+  });
+});
+
+describe('SupplierOrdersService failed orders', () => {
+  const failed = {
+    status: 'failed',
+    supplier_order_id: 'RG-1',
+    supplier_order_ids: ['RG-1'],
+    supplier_status: 'failed',
+    refund_status: 'pending',
+  };
+
+  it('marks a refund as owed when the supplier fails a paid order', async () => {
+    const { db, recharge, service } = makeService({
+      supplier_order_id: 'RG-1',
+      supplier_order_ids: ['RG-1'],
+    });
+    recharge.getOrder.mockResolvedValue({ order_id: 'RG-1', status: 'failed' });
+
+    await service.syncOrderStatus('order-1');
+
+    expect(db.orders[0]).toMatchObject({ status: 'failed', refund_status: 'pending' });
+  });
+
+  it('resubmits a failed order under a new buyer_ref', async () => {
+    const { db, recharge, service } = makeService(failed);
+    recharge.getOrder.mockResolvedValue({ order_id: 'RG-1', status: 'failed' });
+    recharge.createOrder.mockResolvedValue({ order_id: 'RG-2', status: 'pending' });
+
+    await service.retryFailedOrder('order-1', 'admin-1');
+
+    expect(recharge.createOrder.mock.calls[0][0].buyer_ref).toBe('SGS-1-R2');
+    expect(db.orders[0]).toMatchObject({
+      status: 'confirmed',
+      supplier_order_id: 'RG-2',
+      supplier_attempt: 2,
+      refund_status: 'none',
+    });
+  });
+
+  it('reuses the buyer_ref when no supplier order was ever recorded', async () => {
+    const { recharge, service } = makeService({
+      ...failed,
+      supplier_order_id: null,
+      supplier_order_ids: [],
+      supplier_status: null,
+    });
+    recharge.createOrder.mockResolvedValue({ order_id: 'RG-1', status: 'pending' });
+
+    await service.retryFailedOrder('order-1', 'admin-1');
+
+    expect(recharge.createOrder.mock.calls[0][0].buyer_ref).toBe('SGS-1');
+  });
+
+  it.each(['delivered', 'pending'])(
+    'refuses to retry while the supplier reports the old order as %s',
+    async (status) => {
+      const { db, recharge, service } = makeService(failed);
+      recharge.getOrder.mockResolvedValue({ order_id: 'RG-1', status });
+
+      await expect(service.retryFailedOrder('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+      expect(recharge.createOrder).not.toHaveBeenCalled();
+      expect(db.orders[0].status).toBe('failed');
+    },
+  );
+
+  it('refuses to retry a refunded order', async () => {
+    const { recharge, service } = makeService({ ...failed, refund_status: 'refunded' });
+
+    await expect(service.retryFailedOrder('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+    expect(recharge.createOrder).not.toHaveBeenCalled();
   });
 });
