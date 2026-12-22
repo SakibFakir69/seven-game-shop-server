@@ -158,3 +158,28 @@ describe('PlayerLookupService other games', () => {
     await expect(service.lookup(MLBB, '1', '2')).resolves.toMatchObject({ status });
   });
 });
+
+describe('PlayerLookupService Roblox (official Users API)', () => {
+  const ROBLOX = { slug: 'roblox', supplier_game_slug: null };
+
+  it('finds a user by ID', async () => {
+    const fetchMock = mockFetch({ body: { id: 1, name: 'Roblox', displayName: 'Roblox' } });
+    await expect(new PlayerLookupService().lookup(ROBLOX, '1')).resolves.toMatchObject({ status: 'found', username: 'Roblox' });
+    expect(fetchMock.mock.calls[0][0]).toBe('https://users.roblox.com/v1/users/1');
+  });
+
+  it('finds a user by username and shows the display name', async () => {
+    const fetchMock = mockFetch({ body: { data: [{ id: 5, name: 'builder_bob', displayName: 'Bob' }] } });
+    await expect(new PlayerLookupService().lookup(ROBLOX, 'builder_bob')).resolves.toMatchObject({
+      status: 'found', username: 'Bob (@builder_bob)',
+    });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ usernames: ['builder_bob'], excludeBannedUsers: true });
+  });
+
+  it('reports a username or ID that does not exist', async () => {
+    mockFetch({ body: { data: [] } });
+    await expect(new PlayerLookupService().lookup(ROBLOX, 'nobody_here_x')).resolves.toMatchObject({ status: 'not_found' });
+    mockFetch({ status: 404, body: { errors: [{ code: 3, message: 'The user id is invalid.' }] } });
+    await expect(new PlayerLookupService().lookup(ROBLOX, '999999999999')).resolves.toMatchObject({ status: 'not_found' });
+  });
+});

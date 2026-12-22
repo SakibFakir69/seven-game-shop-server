@@ -25,6 +25,8 @@ const NOT_FOUND: PlayerLookupResult = { ...UNAVAILABLE, status: 'not_found' };
 
 const FREE_FIRE = /^(ff|free-?fire)(-|$)/;
 
+const ROBLOX = /^roblox(-|$)/;
+
 const CODASHOP_URL = 'https://order-sg.codashop.com/initPayment.action';
 
 /** Our game slugs -> Neferbyte paths (https://neferbyte.com/docs/). */
@@ -60,7 +62,7 @@ const ENKA_GAMES: Record<string, string> = {
 /**
  * Finds the real in-game name behind a player ID.
  * Free without a key: Free Fire (the supplier's public check), Mobile Legends
- * (Codashop's ID check, then a community API) and Genshin / Star Rail / ZZZ (Enka). The other games need a
+ * (Codashop's ID check, then a community API), Roblox (its own Users API) and Genshin / Star Rail / ZZZ (Enka). The other games need a
  * NEFERBYTE_API_KEY; without it they are reported as unavailable.
  */
 @Injectable()
@@ -110,6 +112,8 @@ export class PlayerLookupService {
         ? this.checkNeferbyte('ff-global', [playerId])
         : result;
     }
+    if (slugs.some((slug) => ROBLOX.test(slug))) return this.checkRoblox(playerId);
+
     const enkaPath = slugs.map((slug) => ENKA_GAMES[slug]).find(Boolean);
     if (enkaPath) return this.checkEnka(enkaPath, playerId);
 
@@ -127,6 +131,45 @@ export class PlayerLookupService {
     return coda.status === 'unavailable'
       ? this.checkMobileLegends(playerId, serverId)
       : coda;
+  }
+
+  /**
+   * Roblox's own public Users API (free, no key). A number is a user ID;
+   * anything else is a username.
+   */
+  private async checkRoblox(playerId: string): Promise<PlayerLookupResult> {
+    const id = playerId.trim();
+    if (/^\d{1,19}$/.test(id)) {
+      const body = await this.getJson(`https://users.roblox.com/v1/users/${id}`);
+      if (Array.isArray(body?.errors) && body.errors.some((e: any) => e?.code === 3)) return NOT_FOUND;
+      return this.robloxName(body);
+    }
+    let body: Record<string, any> | null = null;
+    try {
+      const response = await fetch('https://users.roblox.com/v1/usernames/users', {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usernames: [id], excludeBannedUsers: true }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      const parsed: unknown = await response.json();
+      body = parsed && typeof parsed === 'object' ? (parsed as Record<string, any>) : null;
+    } catch (error) {
+      this.logger.warn(`Roblox lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+      return UNAVAILABLE;
+    }
+    if (Array.isArray(body?.data)) {
+      return body.data.length === 0 ? NOT_FOUND : this.robloxName(body.data[0]);
+    }
+    return UNAVAILABLE;
+  }
+
+  /** Shows "Display name (@username)" when the two differ. */
+  private robloxName(user: Record<string, any> | null | undefined): PlayerLookupResult {
+    const name = typeof user?.name === 'string' ? user.name.trim() : '';
+    const display = typeof user?.displayName === 'string' ? user.displayName.trim() : '';
+    if (!name) return UNAVAILABLE;
+    return this.found(display && display !== name ? `${display} (@${name})` : name);
   }
 
   /**

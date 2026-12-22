@@ -27,6 +27,10 @@ const UID_RULES: Record<string, UidRule> = {
   freefire: { pattern: /^\d{6,15}$/, hint: '6-15 digits' },
   ff: { pattern: /^\d{6,15}$/, hint: '6-15 digits' },
   'pubg-mobile': { pattern: /^\d{6,12}$/, hint: '6-12 digits' },
+  roblox: {
+    pattern: /^(\d{1,19}|[A-Za-z0-9_]{3,20})$/,
+    hint: 'a Roblox username or user ID',
+  },
 };
 
 const DEFAULT_UID_RULE: UidRule = {
