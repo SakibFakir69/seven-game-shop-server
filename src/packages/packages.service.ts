@@ -61,11 +61,11 @@ export class PackagesService {
     return {
       game_id: dto.gameId,
       name: dto.name,
-      description: dto.description ?? null,
+      description: dto.description || null,
       price: dto.price ?? 0,
       selling_price: dto.sellingPrice,
       currency: dto.currency ?? 'BDT',
-      region: dto.region ?? null,
+      region: dto.region || null,
       package_identifier: dto.packageIdentifier || null,
       pricing_mode: 'MANUAL',
       ...(dto.isActive !== undefined ? { is_active: dto.isActive } : {}),
@@ -142,7 +142,7 @@ export class PackagesService {
 
     if (dto.gameId !== undefined) updateData.game_id = dto.gameId;
     if (dto.name !== undefined) updateData.name = dto.name;
-    if (dto.description !== undefined) updateData.description = dto.description;
+    if (dto.description !== undefined) updateData.description = dto.description || null;
     if (dto.price !== undefined) updateData.price = dto.price;
     if (dto.sellingPrice !== undefined) {
       updateData.selling_price = dto.sellingPrice;
@@ -151,7 +151,7 @@ export class PackagesService {
       updateData.pricing_mode = 'MANUAL';
     }
     if (dto.currency !== undefined) updateData.currency = dto.currency;
-    if (dto.region !== undefined) updateData.region = dto.region;
+    if (dto.region !== undefined) updateData.region = dto.region || null;
     if (dto.packageIdentifier !== undefined) {
       updateData.package_identifier = dto.packageIdentifier || null;
     }

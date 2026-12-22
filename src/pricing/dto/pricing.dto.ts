@@ -15,6 +15,18 @@ import {
 const trim = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
 
+/** Rounds numbers (or numeric strings) to `places`; null and blanks stay null. */
+const rounded =
+  (places: number) =>
+  ({ value }: { value: unknown }) => {
+    if (value === null || value === '') return null;
+    if (value === undefined) return undefined;
+    const n = typeof value === 'string' ? Number(value.trim()) : value;
+    if (typeof n !== 'number' || !Number.isFinite(n)) return value;
+    const factor = 10 ** places;
+    return Math.round((n + Number.EPSILON) * factor) / factor;
+  };
+
 export class UpdatePricingSettingsDto {
   @IsOptional()
   @IsUUID()
@@ -30,9 +42,10 @@ export class UpdatePricingSettingsDto {
   supplierGameSlug?: string | null;
 
   @IsOptional()
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  @Max(1000)
+  @Transform(rounded(2))
+  @IsNumber({}, { message: 'Profit margin must be a number.' })
+  @Min(0, { message: 'Profit margin cannot be negative.' })
+  @Max(1000, { message: 'Profit margin can be at most 1000%.' })
   profitMargin?: number | null;
 
   @IsOptional()
@@ -50,17 +63,19 @@ export class UpdatePricingSettingsDto {
 
 /** The one USDT -> BDT rate used for every RechargeGames price. */
 export class UpdateUsdtRateDto {
-  @IsNumber({ maxDecimalPlaces: 4 })
-  @Min(0.0001)
-  @Max(1000)
+  @Transform(rounded(4))
+  @IsNumber({}, { message: 'USDT rate must be a number.' })
+  @Min(0.0001, { message: 'USDT rate must be greater than 0.' })
+  @Max(1000, { message: 'USDT rate can be at most 1000.' })
   usdtRate!: number;
 }
 
 export class UpdatePackagePricingDto {
   @IsOptional()
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  @Max(10_000_000)
+  @Transform(rounded(2))
+  @IsNumber({}, { message: 'Selling price must be a number.' })
+  @Min(0, { message: 'Selling price cannot be negative.' })
+  @Max(10_000_000, { message: 'Selling price is too large.' })
   sellingPrice?: number | null;
 
   @IsOptional()
