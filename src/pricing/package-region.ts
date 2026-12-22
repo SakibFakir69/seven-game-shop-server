@@ -39,7 +39,7 @@ export type RegionVerdict = 'bd' | 'global' | 'foreign' | 'unknown';
 
 /** Splits keys like "mlbb/indonesia/86-diamonds" into searchable words. */
 function words(value: unknown): string {
-  return typeof value === 'string' ? value.replace(/[\/_.|:-]+/g, ' ').trim() : '';
+  return typeof value === 'string' ? value.replace(/[/_.|:-]+/g, ' ').trim() : '';
 }
 
 /**
