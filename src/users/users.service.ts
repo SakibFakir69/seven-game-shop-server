@@ -1,3 +1,4 @@
+import { loadPackageCounts } from '../packages/package-stats.js';
 import { dbError } from '../common/db-error.js';
 import {
   Injectable,
@@ -228,7 +229,7 @@ export class UsersService {
     const { data: games, error } = await supabase
       .from('games')
       .select(
-        'id, name, slug, description, image_url, is_active, display_order, requires_uid, requires_server_id',
+        'id, name, slug, description, image_url, is_active, is_published, display_order, requires_uid, requires_server_id, requires_account',
       )
       .in('id', allIds)
       .eq('is_active', true);
@@ -236,7 +237,18 @@ export class UsersService {
       throw new InternalServerErrorException('Unable to load your games');
     }
 
-    const rows: UserGameRow[] = (games ?? []).map((game) => ({
+    // Only games a customer can buy from right now, as in the game list.
+    let counts = new Map<string, { live: number }>();
+    try {
+      counts = await loadPackageCounts(supabase, (games ?? []).map((g) => g.id));
+    } catch {
+      throw new InternalServerErrorException('Unable to load your games');
+    }
+    const onSale = (games ?? []).filter(
+      (game) => game.is_published !== false && (counts.get(game.id)?.live ?? 0) > 0,
+    );
+
+    const rows: UserGameRow[] = onSale.map(({ is_published: _published, ...game }) => ({
       ...game,
       source: savedAt.has(game.id) ? ('saved' as const) : ('orders' as const),
       saved_at: savedAt.get(game.id) ?? null,

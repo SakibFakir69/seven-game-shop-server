@@ -179,10 +179,10 @@ export class GamesService {
 
     // Bangladesh-server and global packages, plus regions allowed for this game.
     const extra = extraByGame.get(game.id) ?? [];
-    return {
-      ...game,
-      packages: ((packages ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra)),
-    };
+    const sellable = ((packages ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra));
+    // A game with nothing to buy is not shown, same as in the game list.
+    if (sellable.length === 0) throw new NotFoundException('Game not found');
+    return { ...game, packages: sellable };
   }
 
   async update(id: string, dto: UpdateGameDto) {

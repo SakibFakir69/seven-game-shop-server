@@ -183,8 +183,10 @@ describe('extra regions per game', () => {
 
       // Still hidden from customers until a package is priced and on.
       expect(await games.findActive()).toHaveLength(0);
+      await expect(games.findBySlug('mobile-legends')).rejects.toThrow(/Game not found/);
       Object.assign(db.packages[0], { selling_price: 150, is_active: true, is_published: true, supplier_available: true });
       expect((await games.findActive()).map((g: any) => g.slug)).toEqual(['mobile-legends']);
+      expect((await games.findBySlug('mobile-legends')).packages).toHaveLength(1);
     } finally {
       MLBB_GROUPS.pop();
     }

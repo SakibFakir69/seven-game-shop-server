@@ -84,12 +84,28 @@ const GAME_ROWS = [
   },
 ];
 
+function livePack(gameId: string) {
+  return { game_id: gameId, name: 'Pack', region: 'Global', is_active: true, is_published: true, supplier_available: true, selling_price: 100 };
+}
+
 describe('UsersService listGames', () => {
+  it('leaves out games with nothing to buy', async () => {
+    queueResults({
+      user_games: [{ data: [{ game_id: 'g1', created_at: '2026-12-19T10:00:00Z' }], error: null }],
+      orders: [{ data: [{ game_id: 'g2' }], error: null }],
+      games: [{ data: GAME_ROWS, error: null }],
+      packages: [{ data: [livePack('g2'), { ...livePack('g1'), selling_price: 0 }], error: null }],
+    });
+    const { data } = await new UsersService().listGames('user-1');
+    expect(data.map((g: any) => g.id)).toEqual(['g2']);
+  });
+
   it('merges saved games with games from order history', async () => {
     queueResults({
       user_games: [{ data: [{ game_id: 'g1', created_at: '2026-12-19T10:00:00Z' }], error: null }],
       orders: [{ data: [{ game_id: 'g1' }, { game_id: 'g2' }], error: null }],
       games: [{ data: GAME_ROWS, error: null }],
+      packages: [{ data: [livePack('g1'), livePack('g2')], error: null }],
     });
 
     const service = new UsersService();
@@ -107,6 +123,7 @@ describe('UsersService listGames', () => {
       user_games: [{ data: null, error: { message: 'relation does not exist' } }],
       orders: [{ data: [{ game_id: 'g2' }], error: null }],
       games: [{ data: [GAME_ROWS[1]], error: null }],
+      packages: [{ data: [livePack('g2')], error: null }],
     });
 
     const service = new UsersService();
