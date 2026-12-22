@@ -10,6 +10,21 @@ interface SupabaseJwtPayload extends JWTPayload {
   email?: string;
   role?: string;
   user_metadata?: unknown;
+  app_metadata?: { provider?: unknown; providers?: unknown };
+}
+
+const STAFF_ROLES = new Set(['admin', 'super_admin']);
+
+/**
+ * Customers sign in with Google only. Email/password stays for staff, who
+ * are created by a super admin. `app_metadata` is set by Supabase Auth and
+ * signed into the token, so users cannot change it.
+ */
+export function signedInWithGoogle(payload: SupabaseJwtPayload): boolean {
+  const meta = payload.app_metadata;
+  if (!meta || typeof meta !== 'object') return false;
+  const providers = Array.isArray(meta.providers) ? meta.providers : [];
+  return meta.provider === 'google' || providers.includes('google');
 }
 
 /**
@@ -98,12 +113,16 @@ export class SupabaseStrategy implements passport.Strategy {
     if (profile && (profile.is_deleted || profile.status !== 'active')) {
       throw new UnauthorizedException('This account has been deactivated.');
     }
+    if (!STAFF_ROLES.has(profile?.role ?? '') && !signedInWithGoogle(payload)) {
+      throw new UnauthorizedException('Please sign in with Google.');
+    }
 
     return {
       id: payload.sub,
       email: payload.email,
       role: payload.role,
       user_metadata: payload.user_metadata, // carries Google name/avatar/picture
+      provider: signedInWithGoogle(payload) ? 'google' : 'email',
       profile,
     };
   }
