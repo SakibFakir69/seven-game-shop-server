@@ -173,3 +173,13 @@ export class LinkSupplierGameDto {
   })
   slug!: string | null;
 }
+
+/** A RechargeGames game to add to the shop as a new game. */
+export class ImportSupplierGameDto {
+  @IsString()
+  @MaxLength(100)
+  @Matches(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, {
+    message: 'Supplier game must be a slug like mobile-legends',
+  })
+  slug!: string;
+}

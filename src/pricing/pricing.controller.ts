@@ -16,6 +16,7 @@ import { AuthGuard } from '@nestjs/passport';
 import { RolesGuard } from '../auth/roles.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
 import {
+  ImportSupplierGameDto,
   LinkSupplierGameDto,
   PricingHistoryQueryDto,
   SetRegionDto,
@@ -51,6 +52,12 @@ export class PricingController {
   @Get('supplier-games')
   supplierGames() {
     return this.pricing.supplierGames();
+  }
+
+  /** Add a new game from a RechargeGames game, switched off, and import its packages. */
+  @Post('supplier-games/import')
+  importSupplierGame(@Body() dto: ImportSupplierGameDto, @Req() req: any) {
+    return this.pricing.importSupplierGame(dto.slug, actorFrom(req));
   }
 
   /** Link this game to a supplier game (null unlinks), then sync it. */

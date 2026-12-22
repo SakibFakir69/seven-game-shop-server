@@ -1584,6 +1584,53 @@ export class PricingService {
    * imports that game's packages. One supplier game can feed only one shop
    * game, so orders never go to the wrong game.
    */
+  /**
+   * Adds a new shop game from a RechargeGames game: creates it switched off,
+   * links it and imports its packages (switched off, with no price), so an
+   * admin can add an image and prices before turning it on.
+   */
+  async importSupplierGame(slugInput: string, actor?: PricingActor | null) {
+    if (!this.recharge.isConfigured()) {
+      throw new BadRequestException('RechargeGames API key is not configured on the server.');
+    }
+    const slug = slugInput.trim().toLowerCase();
+    const { data: existing, error: existingError } = await this.supabase.client
+      .from('games')
+      .select('id, name, slug, supplier_game_slug');
+    if (existingError) this.fail('Check existing games', existingError);
+    const clash = ((existing ?? []) as any[]).find(
+      (g) =>
+        String(g.supplier_game_slug || '').toLowerCase() === slug ||
+        String(g.slug || '').toLowerCase() === slug,
+    );
+    if (clash) {
+      throw new BadRequestException(
+        String(clash.supplier_game_slug || '').toLowerCase() === slug
+          ? `"${slug}" is already added as ${clash.name}.`
+          : `A game with the slug "${slug}" already exists (${clash.name}). Link it from Pricing instead.`,
+      );
+    }
+
+    const catalog = await this.recharge.fetchGame(slug, true);
+    const category = findCategory(catalog, slug);
+    if (!category) throw new BadRequestException(`RechargeGames has no game "${slug}".`);
+    const name = String(category.name || slug).trim().slice(0, 100) || slug;
+
+    const { data: created, error } = await this.supabase.client
+      .from('games')
+      .insert({ name, slug, is_active: false, is_published: false })
+      .select('id')
+      .single();
+    if (error) {
+      if ((error as any).code === '23505') {
+        throw new BadRequestException(`A game with the slug "${slug}" already exists.`);
+      }
+      this.fail('Create game', error);
+    }
+    const gameId = (created as any).id as string;
+    return this.linkSupplierGame(gameId, slug, actor);
+  }
+
   async linkSupplierGame(gameId: string, slugInput: string | null, actor?: PricingActor | null) {
     const game = await this.fetchGameRow(gameId);
     const slug = slugInput ? slugInput.trim().toLowerCase() : null;

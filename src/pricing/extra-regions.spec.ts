@@ -153,4 +153,39 @@ describe('extra regions per game', () => {
       is_active: true,
     });
   });
+
+  it('adds a new game from RechargeGames, switched off, with its packages unpriced', async () => {
+    const { db, service } = setup();
+    db.games = [];
+    MLBB_GROUPS.push({ slug: 'global', products: [{ name: '50 Diamonds', price: 1, product_key: 'topup/mobile-legends/global/50 Diamonds' }] });
+    try {
+      const result = await service.importSupplierGame('mobile-legends');
+      expect(result.syncError).toBeNull();
+      expect(db.games).toHaveLength(1);
+      expect(db.games[0]).toMatchObject({
+        name: 'Mobile Legends',
+        slug: 'mobile-legends',
+        supplier_game_slug: 'mobile-legends',
+        supplier_id: 'sup',
+        is_active: false,
+        is_published: false,
+        requires_server_id: true,
+      });
+      expect(db.packages).toHaveLength(1);
+      expect(db.packages[0]).toMatchObject({ game_id: db.games[0].id, selling_price: 0, is_active: false, price: 120 });
+    } finally {
+      MLBB_GROUPS.pop();
+    }
+  });
+
+  it('refuses to add a supplier game twice', async () => {
+    const { service } = setup();
+    await expect(service.importSupplierGame('mobile-legends')).rejects.toThrow(/already added as MLBB/);
+  });
+
+  it('refuses when a shop game already uses that slug', async () => {
+    const { db, service } = setup();
+    db.games[0].supplier_game_slug = null;
+    await expect(service.importSupplierGame('mobile-legends')).rejects.toThrow(/Link it from Pricing instead/);
+  });
 });
