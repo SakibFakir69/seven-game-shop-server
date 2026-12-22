@@ -1,4 +1,19 @@
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Req, UseGuards } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Req,
+  UploadedFile,
+  UseGuards,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { memoryStorage } from 'multer';
 import { AuthGuard } from '@nestjs/passport';
 import { UsersService } from './users.service.js';
 
@@ -6,6 +21,18 @@ import { UpdateProfileDto } from './dto/update-profile.dto.js';
 import { SyncProfileDto } from './dto/sync-profile.dto.js';
 import { AddGameDto } from './dto/add-game.dto.js';
 import { UpdateSettingsDto } from './dto/update-settings.dto.js';
+
+/** Profile photos: jpeg, png or webp, at most 2 MB. */
+const avatarUploadOptions = {
+  storage: memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024, files: 1 },
+  fileFilter: (_req: any, file: Express.Multer.File, cb: any) => {
+    if (!/^image\/(jpeg|png|webp)$/.test(file.mimetype)) {
+      return cb(new BadRequestException('Use a JPG, PNG or WebP photo.'), false);
+    }
+    cb(null, true);
+  },
+};
 
 @UseGuards(AuthGuard('supabase'))
 @Controller('users')
@@ -34,6 +61,13 @@ export class UsersController {
   @Post('me')
   updateProfile(@Req() req: any, @Body() dto: UpdateProfileDto) {
     return this.usersService.updateProfile(req.user.id, dto);
+  }
+
+  /** Upload a profile photo; replaces the previous one. */
+  @Post('me/avatar')
+  @UseInterceptors(FileInterceptor('image', avatarUploadOptions))
+  uploadAvatar(@Req() req: any, @UploadedFile() image?: Express.Multer.File) {
+    return this.usersService.uploadAvatar(req.user.id, image);
   }
 
   /** The customer's saved games + games inferred from their order history. */

@@ -1,6 +1,7 @@
 import { loadPackageCounts } from '../packages/package-stats.js';
 import { dbError } from '../common/db-error.js';
 import {
+  BadRequestException,
   Injectable,
   InternalServerErrorException,
   Logger,
@@ -11,6 +12,7 @@ import { UserProfile } from './types/profile.type.js';
 import { UpdateProfileDto } from './dto/update-profile.dto.js';
 import { UpdateSettingsDto } from './dto/update-settings.dto.js';
 import { getSupabaseAdmin } from '../supabase/supabase-admin.util.js';
+import { publicBucket, uploadPublicImage } from '../supabase/storage.util.js';
 
 /** Persisted customer preferences (`user_settings.preferences`). */
 export interface UserSettingsPreferences {
@@ -42,6 +44,16 @@ export interface UserGameRow {
 
 const PROFILE_COLUMNS =
   'id, email, name, avatar_url, role, status, is_deleted, terms_accepted, terms_accepted_at, created_at, updated_at';
+
+/** The storage path of a photo this user uploaded earlier, if the URL is one. */
+export function ownAvatarPath(url: string | null | undefined, userId: string): string | null {
+  if (!url) return null;
+  const marker = `/storage/v1/object/public/${publicBucket()}/`;
+  const at = url.indexOf(marker);
+  if (at === -1) return null;
+  const path = decodeURIComponent(url.slice(at + marker.length).split('?')[0]);
+  return path.startsWith(`avatars/${userId}/`) && !path.includes('..') ? path : null;
+}
 
 @Injectable()
 export class UsersService {
@@ -168,6 +180,49 @@ export class UsersService {
 
     if (error) throw dbError(error);
     if (!data) throw new NotFoundException('User not found');
+    return data;
+  }
+
+  /**
+   * Stores a new profile photo under avatars/<userId>/ and points the
+   * profile at it. The previous uploaded photo is deleted so storage stays
+   * small; a Google photo URL is simply replaced.
+   */
+  async uploadAvatar(
+    userId: string,
+    file: Express.Multer.File | undefined,
+  ): Promise<UserProfile> {
+    if (!file) throw new BadRequestException('Choose a photo to upload.');
+    const supabase = getSupabaseAdmin();
+
+    const { data: existing, error: loadError } = await supabase
+      .from(this.table)
+      .select('avatar_url')
+      .eq('id', userId)
+      .eq('is_deleted', false)
+      .maybeSingle();
+    if (loadError) throw dbError(loadError);
+    if (!existing) throw new NotFoundException('User not found');
+
+    const url = await uploadPublicImage(file, `avatars/${userId}`);
+
+    const { data, error } = await supabase
+      .from(this.table)
+      .update({ avatar_url: url, updated_at: new Date().toISOString() })
+      .eq('id', userId)
+      .eq('is_deleted', false)
+      .select(PROFILE_COLUMNS)
+      .maybeSingle();
+    if (error) throw dbError(error);
+    if (!data) throw new NotFoundException('User not found');
+
+    const oldPath = ownAvatarPath(existing.avatar_url, userId);
+    if (oldPath) {
+      const { error: removeError } = await supabase.storage.from(publicBucket()).remove([oldPath]);
+      if (removeError) {
+        this.logger.warn(`Old avatar for ${userId} was not deleted: ${removeError.message}`);
+      }
+    }
     return data;
   }
 
