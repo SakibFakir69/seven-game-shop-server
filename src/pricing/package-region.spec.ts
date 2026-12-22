@@ -85,7 +85,7 @@ describe('package counts shared by the admin pages', () => {
         { game_id: 'g1', region: 'Indonesia', is_active: true, selling_price: 90 },
         { game_id: 'g2', region: 'Indonesia', is_active: true, is_published: true, selling_price: 90 },
       ],
-      new Map([['g2', ['indonesia']]]),
+      new Map([['g2', { extra: ['indonesia'], disabled: [] }]]),
     );
     expect(counts.get('g1')).toEqual({ total: 3, active: 2, live: 1 });
     expect(counts.get('g2')).toEqual({ total: 1, active: 1, live: 1 });

@@ -7,7 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 
-import { isSellablePackage, loadExtraRegions } from '../pricing/package-region.js';
+import { isSellablePackage, loadRegionRules } from '../pricing/package-region.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { CreatePackageDto } from './dto/create-package.dto.js';
 import { UpdatePackageDto } from './dto/update-package.dto.js';
@@ -231,7 +231,7 @@ export class PackagesService {
         .gt('selling_price', 0)
         .order('display_order', { ascending: true })
         .order('created_at', { ascending: true }),
-      loadExtraRegions(this.supabase.client, [gameId]),
+      loadRegionRules(this.supabase.client, [gameId]),
     ]);
 
     const game = gameResult.data;
@@ -277,7 +277,7 @@ export class PackagesService {
     if (packagesError) this.fail('List packages', packagesError);
 
     const search = options.search?.trim().toLowerCase();
-    const extraByGame = await loadExtraRegions(this.supabase.client, gameIds);
+    const extraByGame = await loadRegionRules(this.supabase.client, gameIds);
     const byGame = new Map<string, any[]>();
     let hiddenForeign = 0;
     for (const pkg of (packages ?? []) as any[]) {

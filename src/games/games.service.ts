@@ -6,7 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 
-import { isSellablePackage, loadExtraRegions } from '../pricing/package-region.js';
+import { isSellablePackage, loadRegionRules } from '../pricing/package-region.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { uploadPublicImage } from '../supabase/storage.util.js';
 import { PUBLIC_PACKAGE_FIELDS } from '../packages/packages.service.js';
@@ -149,7 +149,7 @@ export class GamesService {
       .gt('selling_price', 0)
       .order('display_order', { ascending: true })
       .order('created_at', { ascending: true }),
-      loadExtraRegions(this.supabase.client, [game.id]),
+      loadRegionRules(this.supabase.client, [game.id]),
     ]);
 
     if (packageError) this.fail('List packages', packageError);

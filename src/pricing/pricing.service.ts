@@ -1,5 +1,9 @@
 import {
   extraRegionsOf,
+  isDefaultRegion,
+  regionRulesOf,
+  toRegionRules,
+  type RegionRules,
   isSellablePackage,
   normalizeRegion,
   packageRegion,
@@ -130,16 +134,17 @@ function groupLabels(group: RechargeGamesGroup | undefined): string {
  */
 export function pickBangladeshGroups(
   groups: RechargeGamesGroup[],
-  extraRegions: string[] = [],
+  rulesInput: RegionRules | string[] = [],
 ): RechargeGamesGroup[] {
-  // A group for another country is dropped unless an admin allowed it for
-  // this game; Bangladesh, global and unlabelled groups stay, and each
-  // product is checked again on its own.
-  return groups.filter(
-    (g) =>
-      extraRegions.includes(groupRegion(g)) ||
-      regionVerdict([groupLabels(g)]) !== 'foreign',
-  );
+  // Bangladesh, global and unlabelled groups stay unless an admin switched
+  // them off for this game; another country's group is dropped unless an
+  // admin switched it on. Each product is checked again on its own.
+  const rules = toRegionRules(rulesInput);
+  return groups.filter((g) => {
+    const region = groupRegion(g);
+    if (region && rules.disabled.includes(region)) return false;
+    return rules.extra.includes(region) || regionVerdict([groupLabels(g)]) !== 'foreign';
+  });
 }
 
 /** A storefront game is both switched on and published. */
@@ -389,8 +394,8 @@ export class PricingService {
     const stats = new Map<string, Record<string, number>>();
     // Count only the packages the shop may sell (BD, global, or an allowed
     // region), the same rule as the Games and Packages pages.
-    const extraByGame = new Map<string, string[]>(
-      ((gamesRes.data ?? []) as any[]).map((g) => [g.id, extraRegionsOf(g)]),
+    const extraByGame = new Map<string, RegionRules>(
+      ((gamesRes.data ?? []) as any[]).map((g) => [g.id, regionRulesOf(g)]),
     );
     for (const pkg of (packagesRes.data ?? []) as any[]) {
       if (!isSellablePackage(pkg, extraByGame.get(pkg.game_id) ?? [])) continue;
@@ -488,7 +493,7 @@ export class PricingService {
       },
       // Bangladesh and global packages only.
       packages: ((packages ?? []) as any[])
-        .filter((pkg) => isSellablePackage(pkg, extraRegionsOf(game)))
+        .filter((pkg) => isSellablePackage(pkg, regionRulesOf(game)))
         .map((pkg) => this.decoratePackage(pkg, game)),
       supplier: this.supplierInfo(rechargeSupplier),
     };
@@ -937,7 +942,7 @@ export class PricingService {
   private normalizeProducts(
     category: RechargeGamesCategory,
     errors: string[],
-    extraRegions: string[] = [],
+    extraRegions: RegionRules | string[] = [],
   ): NormalizedProduct[] {
     const out: NormalizedProduct[] = [];
     const seenInCategory = new Set<string>();
@@ -1009,7 +1014,9 @@ export class PricingService {
     const products = this.normalizeProducts(
       category,
       summary.errors,
-      extraRegionsOf(localGame),
+      // Switched-off regions are still synced so prices stay current; every
+      // read path hides them.
+      { extra: regionRulesOf(localGame).extra, disabled: [] },
     );
     const supplierListedProducts = [
       ...(category.products ?? []),
@@ -1482,41 +1489,61 @@ export class PricingService {
   }
 
   /**
-   * The regions the supplier sells this game in, and which of them the shop
-   * sells: Bangladesh and global always, other regions only when an admin
-   * allowed them for this game.
+   * Every region of one game, from the supplier catalog and from the
+   * packages already in the shop, with its on/off switch. Bangladesh,
+   * global and unlabelled regions are on by default; other countries are
+   * off by default. An admin can switch any of them.
    */
   async supplierRegions(gameId: string) {
     const game = await this.fetchGameRow(gameId);
-    const extra = extraRegionsOf(game);
+    const rules = regionRulesOf(game);
     const { data: packages, error } = await this.supabase.client
       .from('packages')
-      .select('region, supplier_product_key, package_identifier, is_active, supplier_available')
+      .select('name, region, supplier_product_key, package_identifier, is_active, is_published, supplier_available, selling_price')
       .eq('game_id', gameId);
     if (error) this.fail('Load game packages', error);
 
-    const local = new Map<string, { total: number; active: number }>();
-    for (const pkg of (packages ?? []) as any[]) {
-      const key = packageRegion(pkg) || '';
-      const entry = local.get(key) ?? { total: 0, active: 0 };
-      if (pkg.supplier_available !== false) entry.total += 1;
-      if (pkg.is_active && pkg.supplier_available !== false) entry.active += 1;
-      local.set(key, entry);
-    }
-
-    let supplierError: string | null = null;
-    const regions: Array<{
+    type Row = {
       region: string;
       label: string;
       products: number;
       outOfStock: number;
       kind: 'bd' | 'global' | 'foreign' | 'unknown';
-      sold: boolean;
-      allowedByAdmin: boolean;
+      defaultOn: boolean;
+      enabled: boolean;
       localPackages: number;
       activePackages: number;
-    }> = [];
+      livePackages: number;
+      onSupplier: boolean;
+    };
+    const rows = new Map<string, Row>();
+    const rowFor = (region: string, label: string, labels: unknown[]): Row => {
+      const existing = rows.get(region);
+      if (existing) return existing;
+      const kind = region || labels.some(Boolean) ? regionVerdict(labels) : 'unknown';
+      const defaultOn = kind !== 'foreign';
+      const row: Row = {
+        region,
+        label: label || 'No region',
+        products: 0,
+        outOfStock: 0,
+        kind,
+        defaultOn,
+        enabled: region
+          ? defaultOn
+            ? !rules.disabled.includes(region)
+            : rules.extra.includes(region)
+          : true,
+        localPackages: 0,
+        activePackages: 0,
+        livePackages: 0,
+        onSupplier: false,
+      };
+      rows.set(region, row);
+      return row;
+    };
 
+    let supplierError: string | null = null;
     if (this.recharge.isConfigured()) {
       try {
         const slug = game.supplier_game_slug || game.slug;
@@ -1530,76 +1557,109 @@ export class PricingService {
               ? category.groups
               : [{ products: category.products ?? [] }];
           for (const group of groups) {
-            const region = groupRegion(group);
-            const label =
-              [group?.name, group?.region, group?.slug].find(
-                (v) => typeof v === 'string' && v.trim(),
-              ) ?? 'No region';
+            const label = [group?.name, group?.region, group?.slug].find(
+              (v) => typeof v === 'string' && v.trim(),
+            );
+            const row = rowFor(groupRegion(group), String(label ?? ''), [groupLabels(group)]);
             const products = Array.isArray(group?.products) ? group.products : [];
-            const kind = region ? regionVerdict([groupLabels(group)]) : 'unknown';
-            const allowedByAdmin = Boolean(region) && extra.includes(region);
-            const counts = local.get(region) ?? { total: 0, active: 0 };
-            regions.push({
-              region,
-              label: String(label),
-              products: products.length,
-              outOfStock: products.filter((p: any) => p?.out_of_stock || p?.outOfStock).length,
-              kind,
-              sold: kind !== 'foreign' || allowedByAdmin,
-              allowedByAdmin,
-              localPackages: counts.total,
-              activePackages: counts.active,
-            });
+            row.onSupplier = true;
+            row.products += products.length;
+            row.outOfStock += products.filter((p: any) => p?.out_of_stock || p?.outOfStock).length;
           }
         }
       } catch (err) {
-        supplierError =
-          err instanceof Error ? err.message : 'Could not load the supplier catalog.';
+        supplierError = err instanceof Error ? err.message : 'Could not load the supplier catalog.';
       }
     } else {
-      supplierError = 'The RechargeGames API key is not configured on the server.';
+      supplierError = 'The RechargeGames API key is not configured, so only regions of packages already in the shop are listed.';
     }
+
+    // Regions of packages already in the shop, including ones the supplier
+    // no longer lists or that were added by hand.
+    for (const pkg of (packages ?? []) as any[]) {
+      const region = packageRegion(pkg);
+      const label = typeof pkg.region === 'string' && pkg.region.trim() ? pkg.region.trim() : region;
+      const row = rowFor(region, label, [pkg.region || region]);
+      row.localPackages += 1;
+      if (pkg.is_active === true) row.activePackages += 1;
+      const price = Number(pkg.selling_price);
+      if (
+        pkg.is_active === true &&
+        pkg.is_published !== false &&
+        pkg.supplier_available !== false &&
+        price > 0
+      ) {
+        row.livePackages += 1;
+      }
+    }
+
+    const order = { bd: 0, global: 1, unknown: 2, foreign: 3 } as const;
+    const regions = [...rows.values()].sort(
+      (x, y) => order[x.kind] - order[y.kind] || x.label.localeCompare(y.label),
+    );
 
     return {
       game: { id: game.id, name: game.name, slug: game.slug },
-      extraRegions: extra,
+      rules,
       regions,
       supplierError,
     };
   }
 
-  /** Saves the extra regions sold for one game, then re-syncs it. */
-  async setExtraRegions(gameId: string, input: string[], actor?: PricingActor | null) {
+  /** Switches one region of one game on or off, then re-syncs the game. */
+  async setRegionEnabled(
+    gameId: string,
+    regionInput: string,
+    enabled: boolean,
+    actor?: PricingActor | null,
+  ) {
     const game = await this.fetchGameRow(gameId);
-    const regions = [...new Set(input.map(normalizeRegion).filter(Boolean))].slice(0, 20);
-    const before = extraRegionsOf(game);
+    const region = normalizeRegion(regionInput);
+    if (!region) throw new BadRequestException('Region is required.');
+    const before = regionRulesOf(game);
+    const extra = new Set(before.extra);
+    const disabled = new Set(before.disabled);
+    if (isDefaultRegion([region])) {
+      extra.delete(region);
+      if (enabled) disabled.delete(region);
+      else disabled.add(region);
+    } else {
+      disabled.delete(region);
+      if (enabled) extra.add(region);
+      else extra.delete(region);
+    }
+    const after = { extra: [...extra].slice(0, 50), disabled: [...disabled].slice(0, 50) };
 
     const { error } = await this.supabase.client
       .from('games')
-      .update({ extra_regions: regions, updated_at: new Date().toISOString() })
+      .update({
+        extra_regions: after.extra,
+        disabled_regions: after.disabled,
+        updated_at: new Date().toISOString(),
+      })
       .eq('id', gameId);
     if (error) {
-      if (/extra_regions/.test(String(error.message))) {
+      if (/extra_regions|disabled_regions/.test(String(error.message))) {
         throw new BadRequestException(
-          'Run the migration 20261222020000_game_extra_regions.sql in Supabase first.',
+          'Run the migrations 20261222020000_game_extra_regions.sql and 20261222030000_game_disabled_regions.sql in Supabase first.',
         );
       }
-      this.fail('Save extra regions', error);
+      this.fail('Save region switch', error);
     }
 
     await this.logHistory({
       gameId,
-      action: 'extra_regions_updated',
+      action: enabled ? 'region_enabled' : 'region_disabled',
       source: 'admin',
       actorId: this.actorId(actor),
-      oldValues: { extraRegions: before },
-      newValues: { extraRegions: regions },
-      metadata: { gameName: game.name },
+      oldValues: before as any,
+      newValues: after as any,
+      metadata: { gameName: game.name, region },
     });
 
-    // Bring in (or discontinue) the packages of the changed regions now.
+    // Switching a region on imports its packages now.
     let sync: SyncSummary | null = null;
-    if (this.recharge.isConfigured() && (game.supplier_id || game.supplier_game_slug)) {
+    if (enabled && this.recharge.isConfigured() && (game.supplier_id || game.supplier_game_slug)) {
       sync = await this.syncSupplier({ gameId }, actor).catch(() => null);
     }
     return { ...(await this.supplierRegions(gameId)), sync };

@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { isSellablePackage, loadExtraRegions } from '../pricing/package-region.js';
+import { isSellablePackage, loadRegionRules, type RegionRules } from '../pricing/package-region.js';
 
 /**
  * One rule for "how many packages does this game have", shared by the
@@ -44,7 +44,7 @@ export function emptyCounts(): GamePackageCounts {
 /** Counts packages per game from rows already loaded. */
 export function countPackages(
   packages: any[],
-  extraByGame: Map<string, string[]>,
+  extraByGame: Map<string, RegionRules>,
 ): Map<string, GamePackageCounts> {
   const counts = new Map<string, GamePackageCounts>();
   for (const pkg of packages) {
@@ -66,7 +66,7 @@ export async function loadPackageCounts(
   if (gameIds.length === 0) return new Map();
   const [{ data, error }, extraByGame] = await Promise.all([
     client.from('packages').select(PACKAGE_COUNT_FIELDS).in('game_id', gameIds),
-    loadExtraRegions(client, gameIds),
+    loadRegionRules(client, gameIds),
   ]);
   if (error) throw error;
   return countPackages((data ?? []) as any[], extraByGame);

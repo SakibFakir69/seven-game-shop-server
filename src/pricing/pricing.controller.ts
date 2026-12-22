@@ -17,8 +17,8 @@ import { RolesGuard } from '../auth/roles.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
 import {
   PricingHistoryQueryDto,
+  SetRegionDto,
   SyncSupplierDto,
-  UpdateExtraRegionsDto,
   UpdatePackagePricingDto,
   UpdatePricingSettingsDto,
   UpdateUsdtRateDto,
@@ -68,14 +68,14 @@ export class PricingController {
     return this.pricing.supplierRegions(gameId);
   }
 
-  /** Sell extra regions for this game (besides Bangladesh and global). */
+  /** Switch one region of this game on or off. */
   @Put('games/:gameId/regions')
-  setRegions(
+  setRegion(
     @Param('gameId', new ParseUUIDPipe()) gameId: string,
-    @Body() dto: UpdateExtraRegionsDto,
+    @Body() dto: SetRegionDto,
     @Req() req: any,
   ) {
-    return this.pricing.setExtraRegions(gameId, dto.regions, actorFrom(req));
+    return this.pricing.setRegionEnabled(gameId, dto.region, dto.enabled, actorFrom(req));
   }
 
   /** Sync one game from the supplier catalog. */

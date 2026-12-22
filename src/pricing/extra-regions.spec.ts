@@ -51,21 +51,36 @@ describe('extra regions per game', () => {
     expect(db.packages.map((p) => p.supplier_product_key)).toEqual(['topup/mobile-legends/indonesia/86 Diamonds']);
   });
 
-  it('lists the supplier regions and which ones are sold', async () => {
+  it('lists the supplier regions and which ones are on', async () => {
     const { service } = setup(['philippines']);
     const result = await service.supplierRegions('g1');
     expect(result.supplierError).toBeNull();
-    expect(result.regions.map((r) => [r.region, r.kind, r.sold, r.allowedByAdmin])).toEqual([
+    expect(result.regions.map((r) => [r.region, r.kind, r.defaultOn, r.enabled])).toEqual([
       ['indonesia', 'foreign', false, false],
-      ['philippines', 'foreign', true, true],
+      ['philippines', 'foreign', false, true],
     ]);
   });
 
-  it('saves extra regions and syncs the game', async () => {
+  it('switches a region on, imports it, and lists the imported packages', async () => {
     const { db, service } = setup();
-    const result = await service.setExtraRegions('g1', ['Indonesia ', 'indonesia']);
+    const result = await service.setRegionEnabled('g1', 'Indonesia ', true);
     expect(db.games[0].extra_regions).toEqual(['indonesia']);
-    expect(result.extraRegions).toEqual(['indonesia']);
     expect(db.packages).toHaveLength(1);
+    expect(result.regions.find((r) => r.region === 'indonesia')).toMatchObject({ enabled: true, localPackages: 1 });
+  });
+
+  it('switches a default region off and hides its packages without a sync', async () => {
+    const { db, service } = setup();
+    db.packages.push({
+      id: 'p1', game_id: 'g1', name: '100 Diamonds', region: 'bangladesh',
+      supplier_product_key: 'topup/mobile-legends/bangladesh/100 Diamonds',
+      is_active: true, is_published: true, supplier_available: true, selling_price: 120,
+    });
+    await service.setRegionEnabled('g1', 'bangladesh', false);
+    expect(db.games[0].disabled_regions).toEqual(['bangladesh']);
+    const pkg = db.packages[0];
+    expect(isSellablePackage(pkg, { extra: [], disabled: ['bangladesh'] })).toBe(false);
+    await service.setRegionEnabled('g1', 'bangladesh', true);
+    expect(db.games[0].disabled_regions).toEqual([]);
   });
 });

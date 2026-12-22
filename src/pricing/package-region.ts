@@ -82,15 +82,50 @@ export function packageRegion(pkg: {
 }
 
 /** Extra regions an admin switched on for one game. */
+/**
+ * An admin's region switches for one game.
+ * - extra: other countries' regions switched on (off by default).
+ * - disabled: regions switched off that are on by default (Bangladesh,
+ *   global or unlabelled ones).
+ * Values are normalized region ids, as packageRegion() returns them.
+ */
+export interface RegionRules {
+  extra: string[];
+  disabled: string[];
+}
+
+export const NO_REGION_RULES: RegionRules = Object.freeze({ extra: [], disabled: [] }) as RegionRules;
+
+function regionList(value: unknown): string[] {
+  return Array.isArray(value) ? [...new Set(value.map(normalizeRegion).filter(Boolean))] : [];
+}
+
 export function extraRegionsOf(game: { extra_regions?: unknown } | null | undefined): string[] {
-  const list = game?.extra_regions;
-  return Array.isArray(list) ? list.map(normalizeRegion).filter(Boolean) : [];
+  return regionList(game?.extra_regions);
+}
+
+export function regionRulesOf(
+  game: { extra_regions?: unknown; disabled_regions?: unknown } | null | undefined,
+): RegionRules {
+  return { extra: regionList(game?.extra_regions), disabled: regionList(game?.disabled_regions) };
+}
+
+/** Accepts rules, or a plain list of extra regions (older callers). */
+export function toRegionRules(rules: RegionRules | string[] | null | undefined): RegionRules {
+  if (!rules) return NO_REGION_RULES;
+  if (Array.isArray(rules)) return { extra: rules, disabled: [] };
+  return rules;
+}
+
+/** Whether a region is on by default: Bangladesh, global or unlabelled. */
+export function isDefaultRegion(labels: unknown[]): boolean {
+  return regionVerdict(labels) !== 'foreign';
 }
 
 /**
- * Package-level check. Bangladesh and global packages are always sold;
- * `extraRegions` are other regions an admin allowed for this game, for
- * games the supplier sells without a Bangladesh or global listing.
+ * Package-level check. Bangladesh and global packages are sold unless an
+ * admin switched their region off for this game; another country's region
+ * is sold only when an admin switched it on.
  *
  * The group label is checked first: a "Global" group keeps its products
  * even if a product name mentions a country by accident. Only the region
@@ -103,11 +138,13 @@ export function isSellablePackage(
     supplier_product_key?: unknown;
     package_identifier?: unknown;
   },
-  extraRegions: string[] = [],
+  rulesInput: RegionRules | string[] = NO_REGION_RULES,
 ): boolean {
-  if (extraRegions.length > 0) {
+  const rules = toRegionRules(rulesInput);
+  if (rules.extra.length > 0 || rules.disabled.length > 0) {
     const region = packageRegion(pkg);
-    if (region && extraRegions.includes(region)) return true;
+    if (region && rules.disabled.includes(region)) return false;
+    if (region && rules.extra.includes(region)) return true;
   }
 
   const group = regionVerdict([pkg.region]);
@@ -125,22 +162,32 @@ export function isSellablePackage(
 }
 
 /**
- * Loads each game's extra regions. Tolerates a database that does not have
- * the column yet (migration not run): every game then has none.
+ * Loads each game's region switches. Tolerates a database without the
+ * columns yet (migrations not run): games then follow the default rule.
  */
-export async function loadExtraRegions(
+export async function loadRegionRules(
   client: any,
   gameIds: string[],
-): Promise<Map<string, string[]>> {
-  const result = new Map<string, string[]>();
+): Promise<Map<string, RegionRules>> {
+  const result = new Map<string, RegionRules>();
   const ids = [...new Set(gameIds.filter(Boolean))];
   if (ids.length === 0) return result;
   try {
-    const { data, error } = await client.from('games').select('id, extra_regions').in('id', ids);
+    let { data, error } = await client
+      .from('games')
+      .select('id, extra_regions, disabled_regions')
+      .in('id', ids);
+    if (error) {
+      // Only the older column exists.
+      ({ data, error } = await client.from('games').select('id, extra_regions').in('id', ids));
+    }
     if (error || !Array.isArray(data)) return result;
-    for (const row of data) result.set(row.id, extraRegionsOf(row));
+    for (const row of data) result.set(row.id, regionRulesOf(row));
   } catch {
-    // Extra regions are optional: never let them break a sale or a listing.
+    // Region switches are optional: never let them break a sale or a listing.
   }
   return result;
 }
+
+/** @deprecated use loadRegionRules */
+export const loadExtraRegions = loadRegionRules;
