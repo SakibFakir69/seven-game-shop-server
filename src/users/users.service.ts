@@ -105,8 +105,10 @@ export class UsersService {
       if (existing.email !== normalizedEmail) {
         updates.email = normalizedEmail;
       }
-      if (safeName && existing.name !== safeName) updates.name = safeName;
-      if (safeAvatarUrl && existing.avatar_url !== safeAvatarUrl) {
+      // Google fills these in once; after that the customer's own Profile
+      // edits win, so a login does not undo them.
+      if (safeName && !existing.name) updates.name = safeName;
+      if (safeAvatarUrl && !existing.avatar_url) {
         updates.avatar_url = safeAvatarUrl;
       }
       if (existing.google_id !== resolvedGoogleId) {

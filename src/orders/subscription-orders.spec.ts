@@ -151,3 +151,25 @@ describe('unpaid orders', () => {
     expect(data.orders.find((o) => o.id === 'paid')?.status).toBe('submitted');
   });
 });
+
+describe('customer order notes', () => {
+  it('keeps admin ids and failure reasons out of what the customer sees', async () => {
+    const { customerNotes } = await import('./orders.service.js');
+    const raw = JSON.stringify({
+      delivery: 'player',
+      verifiedUsername: 'Ace',
+      rejectionReason: 'Payment could not be verified',
+      rejectedBy: 'admin-uuid',
+      failureReason: 'supplier out of stock',
+      failedBy: 'admin-uuid',
+    });
+    const safe = JSON.parse(customerNotes(raw)!);
+    expect(safe).toEqual({
+      delivery: 'player',
+      verifiedUsername: 'Ace',
+      rejectionReason: 'Payment could not be verified',
+    });
+    expect(customerNotes('not json')).toBeNull();
+    expect(customerNotes(JSON.stringify({ failedBy: 'x' }))).toBeNull();
+  });
+});

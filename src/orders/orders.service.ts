@@ -140,6 +140,35 @@ const MAX_OPEN_ORDERS = 5;
 /** Unpaid (pending) orders expire after this long. */
 export const UNPAID_ORDER_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** Order notes a customer may see; admin ids and failure reasons stay internal. */
+const CUSTOMER_NOTE_KEYS = [
+  'delivery',
+  'accountEmail',
+  'verifiedUsername',
+  'quantity',
+  'region',
+  'serverId',
+  'rejectionReason',
+  'expired',
+] as const;
+
+export function customerNotes(notes: unknown): string | null {
+  let parsed: any = notes;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const safe: Record<string, unknown> = {};
+  for (const key of CUSTOMER_NOTE_KEYS) {
+    if (parsed[key] !== undefined) safe[key] = parsed[key];
+  }
+  return Object.keys(safe).length ? JSON.stringify(safe) : null;
+}
+
 function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
@@ -538,6 +567,8 @@ export class OrderService {
       .eq('id', id)
       .eq('user_id', userId)
       .eq('status', 'pending')
+      // An order left unpaid for a day has expired; its price may be stale.
+      .gte('created_at', new Date(Date.now() - UNPAID_ORDER_TTL_MS).toISOString())
       .select()
       .maybeSingle();
 
@@ -550,7 +581,7 @@ export class OrderService {
 
     if (!data) {
       throw new ConflictException(
-        'Order not found or payment already submitted',
+        'This order can no longer be paid: payment was already sent, or it expired after 24 hours. Please place a new order.',
       );
     }
 
@@ -590,7 +621,7 @@ export class OrderService {
     if (!data) throw new NotFoundException('Order not found');
 
     const { supplier_delivery_note: note, ...order } = data as any;
-    return { ...order, ...customerDelivery(order, note) };
+    return { ...order, ...customerDelivery(order, note), notes: customerNotes(order.notes) };
   }
 
   /**
@@ -647,6 +678,7 @@ export class OrderService {
       data: ((data ?? []) as any[]).map(({ supplier_delivery_note: note, ...order }) => ({
         ...order,
         ...customerDelivery(order, note),
+        notes: customerNotes(order.notes),
       })),
       pagination: {
         page: safePage,
