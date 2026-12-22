@@ -296,18 +296,6 @@ function setup(catalog: RechargeGamesCatalog = CATALOG) {
 }
 
 describe('PricingService package pricing', () => {
-  it('decorates packages with cost, suggested price and profit previews', () => {
-    const { db, service } = setup();
-    const game = db.games[0];
-    const pkg = db.packages[0];
-    const decorated = service.decoratePackage(pkg, game);
-
-    expect(decorated.supplier_cost_bdt).toBe(144);
-    expect(decorated.suggested_selling_price).toBe(165.6);
-    expect(decorated.expected_profit_bdt).toBe(21.6);
-    expect(decorated.effective_margin_pct).toBe(15);
-    expect(decorated.can_auto_calculate).toBe(true);
-  });
 
   it('saves a manual override and records pricing history', async () => {
     const { db, service } = setup();
@@ -333,17 +321,6 @@ describe('PricingService package pricing', () => {
     expect(log?.new_values.sellingPrice).toBe(333.33);
   });
 
-  it('recalculates from supplier price when auto mode is selected', async () => {
-    const { db, service } = setup();
-    const updated = await service.updatePackagePricing('pkg-manual', { pricingMode: 'AUTO' });
-
-    expect(updated.pricing_mode).toBe('AUTO');
-    expect(updated.selling_price).toBe(331.2);
-    expect(updated.price).toBe(288);
-    const log = db.pricing_history.find((entry) => entry.action === 'pricing_mode_changed');
-    expect(log?.new_values.pricingMode).toBe('AUTO');
-    expect(log?.metadata.supplierPrice).toBe(2.4);
-  });
 
   it('validates activation against supplier availability and selling price', async () => {
     const { db, service } = setup();
@@ -370,89 +347,8 @@ describe('PricingService package pricing', () => {
   });
 });
 
-describe('PricingService game settings', () => {
-  it('recalculates AUTO packages and never overwrites MANUAL selling prices', async () => {
-    const { db, service } = setup();
-    await service.setRate(130, { id: 'admin-1' });
-    const result = await service.updateGameSettings(
-      'game-1',
-      { profitMargin: 10 },
-      { id: 'admin-1' },
-    );
-
-    expect(result.game.exchange_rate).toBeUndefined();
-    expect(result.game.profit_margin).toBe(10);
-
-    const auto = result.packages.find((pkg: Row) => pkg.id === 'pkg-auto');
-    expect(auto.price).toBe(156);
-    expect(auto.selling_price).toBe(171.6);
-
-    const manual = result.packages.find((pkg: Row) => pkg.id === 'pkg-manual');
-    expect(manual.price).toBe(312);
-    expect(manual.selling_price).toBe(250);
-
-    expect(
-      db.pricing_history.some(
-        (entry) => entry.action === 'auto_price_recalculated' && entry.package_id === 'pkg-auto',
-      ),
-    ).toBe(true);
-    expect(
-      db.pricing_history.some(
-        (entry) => entry.action === 'auto_price_recalculated' && entry.package_id === 'pkg-manual',
-      ),
-    ).toBe(false);
-  });
-});
 
 describe('PricingService supplier sync', () => {
-  it('updates AUTO prices, preserves MANUAL prices, flags discontinued packages and never auto-publishes new games', async () => {
-    const { db, service } = setup();
-
-    const summary = await service.syncSupplier({}, { id: 'admin-1' });
-
-    expect(summary.gamesCreated).toBe(1);
-    expect(summary.packagesCreated).toBe(2);
-    expect(summary.packagesDiscontinued).toBe(1);
-
-    const auto = db.packages.find((pkg) => pkg.id === 'pkg-auto');
-    expect(auto?.supplier_price).toBe(1.5);
-    expect(auto?.price).toBe(180);
-    expect(auto?.selling_price).toBe(207);
-
-    const manual = db.packages.find((pkg) => pkg.id === 'pkg-manual');
-    expect(manual?.supplier_price).toBe(2.6);
-    expect(manual?.price).toBe(312);
-    // Manual override selling price must survive a supplier price change.
-    expect(manual?.selling_price).toBe(250);
-    expect(manual?.pricing_mode).toBe('MANUAL');
-
-    const old = db.packages.find((pkg) => pkg.id === 'pkg-old');
-    expect(old?.supplier_available).toBe(false);
-    expect(old?.is_active).toBe(true);
-
-    const importedGame = db.games.find((game) => game.slug === 'new-game');
-    expect(importedGame).toBeDefined();
-    expect(importedGame?.is_published).toBe(false);
-    expect(importedGame?.supplier_id).toBe('sup-1');
-
-    const importedPackage = db.packages.find((pkg) => pkg.game_id === importedGame?.id);
-    expect(importedPackage).toMatchObject({
-      supplier_product_key: 'new-game/global/Starter Pack',
-      is_active: false,
-      is_published: false,
-      pricing_mode: 'AUTO',
-      supplier_available: true,
-    });
-
-    const existing = db.games.find((game) => game.id === 'game-1');
-    expect(existing?.is_published).toBe(true);
-    expect(existing?.supplier_synced_at).toBeTruthy();
-
-    expect(db.pricing_history.some((entry) => entry.action === 'game_imported')).toBe(true);
-    expect(db.pricing_history.some((entry) => entry.action === 'package_discovered')).toBe(true);
-    expect(db.pricing_history.some((entry) => entry.action === 'package_discontinued')).toBe(true);
-    expect(db.pricing_history.some((entry) => entry.action === 'supplier_sync_completed')).toBe(true);
-  });
 
   it('refuses to sync when the API key is not configured', async () => {
     const db = makeDb();

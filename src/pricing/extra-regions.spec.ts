@@ -118,49 +118,39 @@ describe('extra regions per game', () => {
     expect(result.sync).toBeNull();
   });
 
-  it('saves a margin without a USDT rate and prices it once the rate is set', async () => {
-    const { db, service } = setup(['indonesia']);
-    await service.syncSupplier({ gameId: 'g1' });
-    db.suppliers[0].usdt_rate = null;
-    db.packages[0].selling_price = 0;
-    await service.updateGameSettings('g1', { profitMargin: 10 } as any);
-    expect(db.games[0].profit_margin).toBe(10);
-    expect(db.packages[0].selling_price).toBe(0);
 
-    await service.setRate(120);
-    expect(db.packages[0].selling_price).toBe(198);
+
+
+  it('imports new packages with no selling price, costed with the USDT rate', async () => {
+    const { db, service } = setup(['indonesia']);
+    await service.updateGameSettings('g1', { profitMargin: 20 } as any).catch(() => null);
+    await service.syncSupplier({ gameId: 'g1' });
+    expect(db.packages[0]).toMatchObject({ selling_price: 0, price: 180, pricing_mode: 'MANUAL' });
   });
 
-  it('recalculates every auto price and profit in bulk after a margin change', async () => {
+  it('never changes a selling price on sync, a rate change or a margin save', async () => {
     const { db, service } = setup(['indonesia']);
     await service.syncSupplier({ gameId: 'g1' });
-    const result = await service.updateGameSettings('g1', { profitMargin: 20 } as any);
-    const pkg = result.packages[0];
-    expect(pkg.supplier_cost_bdt).toBe(180);
-    expect(pkg.selling_price).toBe(216);
-    expect(pkg.expected_profit_bdt).toBe(36);
-    expect(db.packages[0].selling_price).toBe(216);
+    db.packages[0].selling_price = 250;
+    db.packages[0].pricing_mode = 'AUTO';
+    await service.updateGameSettings('g1', { profitMargin: 50 } as any);
+    await service.setRate(130);
+    await service.syncSupplier({ gameId: 'g1' });
+    expect(db.packages[0]).toMatchObject({ selling_price: 250, price: 195 });
   });
 
-  it('applies the margin only to switched-on regions, and prices unpriced packages', async () => {
+  it('takes a hand-entered price and shows cost and profit', async () => {
     const { db, service } = setup(['indonesia']);
     await service.syncSupplier({ gameId: 'g1' });
-    db.packages.push({
-      id: 'off', game_id: 'g1', name: '86 Diamonds', region: 'philippines',
-      supplier_product_key: 'topup/mobile-legends/philippines/86 Diamonds',
-      supplier_price: 1.6, selling_price: 0, pricing_mode: 'AUTO', is_active: false,
+    const id = db.packages[0].id;
+    await expect(service.updatePackagePricing(id, { pricingMode: 'AUTO' } as any)).rejects.toThrow(/Margin pricing is turned off/);
+    await service.updatePackagePricing(id, { sellingPrice: 200, isActive: true } as any);
+    const detail = await service.getGamePricing('g1');
+    expect(detail.packages[0]).toMatchObject({
+      selling_price: 200,
+      supplier_cost_bdt: 180,
+      expected_profit_bdt: 20,
+      is_active: true,
     });
-    db.packages.push({
-      id: 'manual0', game_id: 'g1', name: '172 Diamonds', region: 'indonesia',
-      supplier_product_key: 'topup/mobile-legends/indonesia/172 Diamonds',
-      supplier_price: 3, selling_price: 0, pricing_mode: 'MANUAL', is_active: false,
-    });
-    await service.updateGameSettings('g1', { profitMargin: 10 } as any);
-    const byId = (id: string) => db.packages.find((p) => p.id === id)!;
-    expect(byId('off').selling_price).toBe(0);
-    expect(byId('manual0')).toMatchObject({ selling_price: 396, pricing_mode: 'AUTO' });
-
-    await service.setRegionEnabled('g1', 'philippines', true);
-    expect(byId('off').selling_price).toBe(211.2);
   });
 });

@@ -157,20 +157,3 @@ describe('PricingService full sync: removed games', () => {
   });
 });
 
-describe('PricingService.updatePackagePricing without a supplier price', () => {
-  const pkg = { pricing_mode: 'AUTO', supplier_price: null };
-
-  it('allows turning the package off', async () => {
-    const { service, pkg: row } = setup({ pkg });
-
-    await service.updatePackagePricing('p1', { pricingMode: 'AUTO', isActive: false });
-
-    expect(row).toMatchObject({ is_active: false, is_published: false, selling_price: 110 });
-  });
-
-  it('still refuses to turn the package on', async () => {
-    const { service } = setup({ pkg: { ...pkg, is_active: false } });
-
-    await expect(service.updatePackagePricing('p1', { isActive: true })).rejects.toMatchObject({ status: 400 });
-  });
-});

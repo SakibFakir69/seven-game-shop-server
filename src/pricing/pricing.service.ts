@@ -1,5 +1,4 @@
 import {
-  extraRegionsOf,
   isDefaultRegion,
   regionRulesOf,
   toRegionRules,
@@ -364,10 +363,9 @@ export class PricingService {
       supplierPrice !== null && rate !== null
         ? supplierCostBdt(supplierPrice, rate)
         : null;
-    const suggested =
-      supplierPrice !== null && rate !== null && margin !== null
-        ? suggestedSellingPrice(supplierPrice, rate, margin)
-        : null;
+    // No margin pricing: prices are entered by hand.
+    const suggested: number | null = null;
+    void margin;
     const selling = numericOrNull(pkg.selling_price) ?? 0;
     return {
       ...pkg,
@@ -383,8 +381,7 @@ export class PricingService {
         cost !== null && cost > 0 && selling > 0
           ? round2(((selling - cost) / cost) * 100)
           : null,
-      can_auto_calculate:
-        supplierPrice !== null && rate !== null && margin !== null,
+      can_auto_calculate: false,
     };
   }
 
@@ -691,16 +688,10 @@ export class PricingService {
       const cost = rate !== null ? supplierCostBdt(supplierPrice, rate) : null;
       if (cost !== null) update.price = cost;
 
-      let newSelling = oldSelling;
-      // A package with no price yet gets the margin price too, even if it
-      // was set to Manual, and from then on follows the margin.
-      const unpriced = oldSelling <= 0;
-      if ((mode === 'AUTO' || unpriced) && cost !== null && margin !== null) {
-        newSelling = suggestedSellingPrice(supplierPrice, rate!, margin);
-        update.selling_price = newSelling;
-        if (mode !== 'AUTO') update.pricing_mode = 'AUTO';
-        recalculated += 1;
-      }
+      // Selling prices are entered by hand; only the cost follows the rate.
+      const newSelling = oldSelling;
+      void mode;
+      void margin;
 
       const belowCost = fallsBelowCost(pkg, oldPrice, cost);
       if (belowCost) {
@@ -804,12 +795,11 @@ export class PricingService {
       throw new BadRequestException('No fields provided to update');
     }
 
-    let targetMode: PricingMode = (
-      dto.pricingMode ??
-      pkg.pricing_mode ??
-      'AUTO'
-    ) as PricingMode;
-    if (targetMode !== 'AUTO' && targetMode !== 'MANUAL') targetMode = 'AUTO';
+    // Selling prices are entered by hand; there is no margin pricing.
+    if (dto.pricingMode === 'AUTO') {
+      throw new BadRequestException('Margin pricing is turned off. Enter the selling price by hand.');
+    }
+    const targetMode = 'MANUAL' as PricingMode;
 
     const rate = numericOrNull(game.exchange_rate);
     const margin = numericOrNull(game.profit_margin);
@@ -1190,8 +1180,8 @@ export class PricingService {
     const margin = numericOrNull(localGame.profit_margin);
     // Selling prices are set only for regions switched on for this game.
     const liveRules = regionRulesOf(localGame);
-    const defaultMode: PricingMode =
-      localGame.pricing_mode === 'MANUAL' ? 'MANUAL' : 'AUTO';
+    // New packages arrive without a selling price; an admin enters it.
+    const defaultMode = 'MANUAL' as PricingMode;
 
     const { data: existingPackages, error: packagesError } =
       await this.supabase.client
@@ -1231,8 +1221,8 @@ export class PricingService {
         const oldSelling = numericOrNull(existing.selling_price) ?? 0;
         const oldCost = numericOrNull(existing.price) ?? 0;
         const wasAvailable = existing.supplier_available !== false;
-        const mode: PricingMode =
-          (existing.pricing_mode ?? 'AUTO') === 'MANUAL' ? 'MANUAL' : 'AUTO';
+        // Selling prices are entered by hand: sync never changes them.
+        const mode = 'MANUAL' as PricingMode;
         const wasLinked =
           existing.supplier_id === supplier.id && Boolean(existing.supplier_product_key);
 

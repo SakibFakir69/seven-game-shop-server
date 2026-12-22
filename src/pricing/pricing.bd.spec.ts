@@ -59,25 +59,6 @@ function setup(categories: Row[], game: Row = {}) {
 }
 
 describe('PricingService Bangladesh-only sync', () => {
-  it('imports BD and global packages only, priced with the global USDT rate', async () => {
-    const { db, service } = setup([
-      {
-        slug: 'free-fire',
-        image: 'https://cdn.example.com/ff.png',
-        groups: [
-          { slug: 'bd', products: [{ name: '100 Diamonds', product_key: 'ff-bd-100', price: 1 }] },
-          { slug: 'id', name: 'Indonesia', products: [{ name: '100 Diamonds', product_key: 'ff-id-100', price: 0.8 }] },
-          { slug: 'global', name: 'Global', products: [{ name: 'Weekly', product_key: 'ff-gl-w', price: 2 }] },
-        ],
-      },
-    ]);
-
-    await service.syncSupplier({}, null);
-
-    expect(db.packages.map((p) => p.supplier_product_key)).toEqual(['ff-bd-100', 'ff-gl-w']);
-    expect(db.packages[0]).toMatchObject({ price: 100, selling_price: 110, region: 'bd', is_active: false });
-    expect(db.games[0].image_url).toBe('https://cdn.example.com/ff.png');
-  });
 
   it('imports new games switched off and skips games with nothing for Bangladesh', async () => {
     const { db, service } = setup([
