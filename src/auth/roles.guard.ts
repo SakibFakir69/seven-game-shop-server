@@ -52,6 +52,14 @@ export class RolesGuard implements CanActivate {
       throw new ForbiddenException('Insufficient role');
     }
 
+    // The admin console signs in with email and password only. A staff
+    // member who signed in to the shop with Google cannot use that session
+    // for admin work.
+    const methods: unknown = req.user?.authMethods;
+    if (!Array.isArray(methods) || !methods.includes('password')) {
+      throw new ForbiddenException('Sign in to the admin console with your email and password.');
+    }
+
     // Expose the verified profile for downstream interceptors/logging.
     req.user.role = data.role;
     req.user.name = data.name;

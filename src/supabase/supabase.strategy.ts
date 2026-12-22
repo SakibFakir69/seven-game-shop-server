@@ -11,6 +11,21 @@ interface SupabaseJwtPayload extends JWTPayload {
   role?: string;
   user_metadata?: unknown;
   app_metadata?: { provider?: unknown; providers?: unknown };
+  amr?: unknown;
+}
+
+/** How this session was signed in ("password", "oauth", ...), from the signed token. */
+export function sessionMethods(payload: SupabaseJwtPayload): string[] {
+  if (!Array.isArray(payload.amr)) return [];
+  return payload.amr
+    .map((entry) =>
+      typeof entry === 'string'
+        ? entry
+        : entry && typeof entry === 'object'
+          ? (entry as { method?: unknown }).method
+          : undefined,
+    )
+    .filter((method): method is string => typeof method === 'string');
 }
 
 const STAFF_ROLES = new Set(['admin', 'super_admin']);
@@ -123,6 +138,7 @@ export class SupabaseStrategy implements passport.Strategy {
       role: payload.role,
       user_metadata: payload.user_metadata, // carries Google name/avatar/picture
       provider: signedInWithGoogle(payload) ? 'google' : 'email',
+      authMethods: sessionMethods(payload),
       profile,
     };
   }
