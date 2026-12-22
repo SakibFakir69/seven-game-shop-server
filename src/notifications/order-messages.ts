@@ -49,5 +49,7 @@ export function orderNotification(
         ? ('alert' as const)
         : ('info' as const),
     orderId: order.id,
+    // Tapping the notification opens this order on My Orders.
+    actionUrl: `/dashboard/orders?order=${encodeURIComponent(order.id)}`,
   };
 }
