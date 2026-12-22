@@ -676,7 +676,11 @@ export class PricingService {
     const history: PricingHistoryInput[] = [];
     const belowCostPackages: Array<{ pkg: any; oldPrice: number; cost: number | null }> = [];
 
+    // The margin applies only to regions switched on for this game; packages
+    // of switched-off regions are hidden and keep their old values.
+    const rules = regionRulesOf(game);
     for (const pkg of (packages ?? []) as any[]) {
+      if (!isSellablePackage(pkg, rules)) continue;
       const supplierPrice = numericOrNull(pkg.supplier_price);
       if (supplierPrice === null) continue;
       const mode: PricingMode = (pkg.pricing_mode ?? 'AUTO') === 'MANUAL' ? 'MANUAL' : 'AUTO';
@@ -691,9 +695,13 @@ export class PricingService {
       if (cost !== null) update.price = cost;
 
       let newSelling = oldSelling;
-      if (mode === 'AUTO' && cost !== null && margin !== null) {
+      // A package with no price yet gets the margin price too, even if it
+      // was set to Manual, and from then on follows the margin.
+      const unpriced = oldSelling <= 0;
+      if ((mode === 'AUTO' || unpriced) && cost !== null && margin !== null) {
         newSelling = suggestedSellingPrice(supplierPrice, rate!, margin);
         update.selling_price = newSelling;
+        if (mode !== 'AUTO') update.pricing_mode = 'AUTO';
         recalculated += 1;
       }
 
@@ -712,7 +720,7 @@ export class PricingService {
 
       rows.push({ ...pkg, ...update });
       if (belowCost) belowCostPackages.push({ pkg, oldPrice, cost });
-      if (mode === 'AUTO' && !nearlyEqual(oldSelling, newSelling)) {
+      if (!nearlyEqual(oldSelling, newSelling)) {
         history.push({
           gameId: game.id,
           packageId: pkg.id,
@@ -1183,6 +1191,8 @@ export class PricingService {
 
     const rate = this.syncRate;
     const margin = numericOrNull(localGame.profit_margin);
+    // Selling prices are set only for regions switched on for this game.
+    const liveRules = regionRulesOf(localGame);
     const defaultMode: PricingMode =
       localGame.pricing_mode === 'MANUAL' ? 'MANUAL' : 'AUTO';
 
@@ -1256,7 +1266,13 @@ export class PricingService {
         if (margin !== null) update.profit_margin = margin;
 
         let newSelling = oldSelling;
-        if (mode === 'AUTO' && cost !== null && margin !== null && rate !== null) {
+        if (
+          mode === 'AUTO' &&
+          cost !== null &&
+          margin !== null &&
+          rate !== null &&
+          isSellablePackage({ ...existing, region: existing.region ?? product.region }, liveRules)
+        ) {
           newSelling = suggestedSellingPrice(product.price, rate, margin);
           update.selling_price = newSelling;
           update.profit_margin = margin;
@@ -1388,7 +1404,14 @@ export class PricingService {
         // Newly discovered supplier package — never auto-publish or auto-activate.
         const mode: PricingMode = defaultMode;
         const selling =
-          mode === 'AUTO' && cost !== null && margin !== null && rate !== null
+          mode === 'AUTO' &&
+          cost !== null &&
+          margin !== null &&
+          rate !== null &&
+          isSellablePackage(
+            { region: product.region, name: product.name, supplier_product_key: product.key },
+            liveRules,
+          )
             ? suggestedSellingPrice(product.price, rate, margin)
             : 0;
         const insert = {
@@ -1811,10 +1834,14 @@ export class PricingService {
       metadata: { gameName: game.name, region },
     });
 
-    // Switching a region on imports its packages now.
+    // Switching a region on imports its packages now and prices them with
+    // the game's margin.
     let sync: SyncSummary | null = null;
-    if (enabled && this.recharge.isConfigured() && (game.supplier_id || game.supplier_game_slug)) {
-      sync = await this.syncSupplier({ gameId }, actor).catch(() => null);
+    if (enabled) {
+      if (this.recharge.isConfigured() && (game.supplier_id || game.supplier_game_slug)) {
+        sync = await this.syncSupplier({ gameId }, actor).catch(() => null);
+      }
+      await this.recalculateAutoPackagesForGame(await this.fetchGameRow(gameId), actor);
     }
     return { ...(await this.supplierRegions(gameId)), sync };
   }

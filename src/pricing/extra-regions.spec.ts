@@ -134,4 +134,26 @@ describe('extra regions per game', () => {
     expect(pkg.expected_profit_bdt).toBe(36);
     expect(db.packages[0].selling_price).toBe(216);
   });
+
+  it('applies the margin only to switched-on regions, and prices unpriced packages', async () => {
+    const { db, service } = setup(['indonesia']);
+    await service.syncSupplier({ gameId: 'g1' });
+    db.packages.push({
+      id: 'off', game_id: 'g1', name: '86 Diamonds', region: 'philippines',
+      supplier_product_key: 'topup/mobile-legends/philippines/86 Diamonds',
+      supplier_price: 1.6, selling_price: 0, pricing_mode: 'AUTO', is_active: false,
+    });
+    db.packages.push({
+      id: 'manual0', game_id: 'g1', name: '172 Diamonds', region: 'indonesia',
+      supplier_product_key: 'topup/mobile-legends/indonesia/172 Diamonds',
+      supplier_price: 3, selling_price: 0, pricing_mode: 'MANUAL', is_active: false,
+    });
+    await service.updateGameSettings('g1', { profitMargin: 10 } as any);
+    const byId = (id: string) => db.packages.find((p) => p.id === id)!;
+    expect(byId('off').selling_price).toBe(0);
+    expect(byId('manual0')).toMatchObject({ selling_price: 396, pricing_mode: 'AUTO' });
+
+    await service.setRegionEnabled('g1', 'philippines', true);
+    expect(byId('off').selling_price).toBe(211.2);
+  });
 });
