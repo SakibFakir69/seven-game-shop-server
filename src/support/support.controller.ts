@@ -2,88 +2,44 @@ import {
   Body,
   Controller,
   Get,
-  Param,
-  ParseUUIDPipe,
   Post,
   Query,
   Req,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { IsIn, IsOptional, IsString, Matches } from 'class-validator';
 import { AuthGuard } from '@nestjs/passport';
 
-import { SupportService } from './support.service.js';
-import { CreateTicketDto } from './dto/create-ticket.dto.js';
-import { SendMessageDto } from './dto/send-message.dto.js';
-import { ThreadQueryDto } from './dto/thread-query.dto.js';
-import { TICKET_STATUSES } from './dto/reply-ticket.dto.js';
+import { ChatImageInterceptor } from './chat-image.js';
+import { ChatService } from './chat.service.js';
+import { ChatMessagesQueryDto, SendChatMessageDto } from './dto/chat.dto.js';
 
-class SupportQueryDto {
-  @IsOptional()
-  @IsIn(['all', ...TICKET_STATUSES])
-  status?: string;
-
-  @IsOptional()
-  @IsString()
-  @Matches(/^\d{1,4}$/)
-  page?: string;
-
-  @IsOptional()
-  @IsString()
-  @Matches(/^\d{1,4}$/)
-  limit?: string;
-}
-
+/** The signed-in customer's one chat with support. */
 @Controller('support')
 @UseGuards(AuthGuard('supabase'))
 export class SupportController {
-  constructor(private readonly support: SupportService) {}
+  constructor(private readonly chat: ChatService) {}
 
-  @Post()
-  create(@Req() req: any, @Body() dto: CreateTicketDto) {
-    return this.support.create(req.user.id, dto);
+  /** Newest messages; `?before=<id>` for older, `?after=<id>` for new ones. */
+  @Get('messages')
+  messages(@Req() req: any, @Query() query: ChatMessagesQueryDto) {
+    return this.chat.customerMessages(req.user.id, query);
   }
 
-  @Get()
-  list(@Req() req: any, @Query() query: SupportQueryDto) {
-    return this.support.listMine(req.user.id, {
-      status: query.status,
-      page: query.page === undefined ? undefined : Number(query.page),
-      limit: query.limit === undefined ? undefined : Number(query.limit),
-    });
+  @Post('messages')
+  @UseInterceptors(ChatImageInterceptor)
+  send(
+    @Req() req: any,
+    @Body() dto: SendChatMessageDto,
+    @UploadedFile() image?: Express.Multer.File,
+  ) {
+    return this.chat.sendAsCustomer(req.user.id, dto, image);
   }
 
-  /** Tickets with a support reply the customer has not opened. */
+  /** For the chat badge. Does not mark anything seen. */
   @Get('unread-count')
   async unread(@Req() req: any) {
-    return { unread_count: await this.support.unreadForCustomer(req.user.id) };
-  }
-
-  /** Chat thread for one of the customer's tickets. */
-  @Get(':id/messages')
-  listMessages(
-    @Req() req: any,
-    @Param('id', new ParseUUIDPipe()) id: string,
-    @Query() query: ThreadQueryDto,
-  ) {
-    return this.support.listMessages(req.user.id, id, query.after);
-  }
-
-  /** Customer continues the conversation (reopens resolved/closed tickets). */
-  @Post(':id/messages')
-  sendMessage(
-    @Req() req: any,
-    @Param('id', new ParseUUIDPipe()) id: string,
-    @Body() dto: SendMessageDto,
-  ) {
-    return this.support.sendMessage(req.user.id, id, dto.body);
-  }
-
-  @Get(':id')
-  getOne(
-    @Req() req: any,
-    @Param('id', new ParseUUIDPipe()) id: string,
-  ) {
-    return this.support.getMine(req.user.id, id);
+    return { unread_count: await this.chat.unreadForCustomer(req.user.id) };
   }
 }

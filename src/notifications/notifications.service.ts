@@ -24,12 +24,11 @@ export interface PersonalNotification {
   message: string;
   type?: 'info' | 'alert';
   orderId?: string | null;
-  ticketId?: string | null;
 }
 
 /** Internal fields (author, owner) are not sent to customers. */
 const CUSTOMER_COLUMNS =
-  'id, title, message, type, audience, channel, status, action_url, order_id, ticket_id, scheduled_at, sent_at, created_at, updated_at';
+  'id, title, message, type, audience, channel, status, action_url, order_id, scheduled_at, sent_at, created_at, updated_at';
 
 /** The badge counts within the newest N, which keeps the lookup bounded. */
 const UNREAD_WINDOW = 100;
@@ -54,7 +53,7 @@ export class NotificationsService {
   constructor(private readonly supabase: SupabaseService) {}
 
   /**
-   * Tell one customer something about their order or ticket. Best-effort: a
+   * Tell one customer something about their order or chat. Best-effort: a
    * failed notification must never fail the order action behind it.
    */
   async notifyUser(userId: string, input: PersonalNotification): Promise<void> {
@@ -70,7 +69,6 @@ export class NotificationsService {
         status: 'sent',
         sent_at: new Date().toISOString(),
         order_id: input.orderId ?? null,
-        ticket_id: input.ticketId ?? null,
       });
       if (error) throw new Error(error.message);
     } catch (error) {

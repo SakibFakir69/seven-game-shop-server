@@ -4,101 +4,65 @@ import {
   Get,
   Param,
   ParseUUIDPipe,
-  Patch,
   Post,
   Query,
   Req,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import {
-  IsIn,
-  IsOptional,
-  IsString,
-  Matches,
-  MaxLength,
-} from 'class-validator';
 import { AuthGuard } from '@nestjs/passport';
 
-import { RolesGuard } from '../auth/roles.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
-import { SupportService } from './support.service.js';
-import { ReplyTicketDto, TICKET_STATUSES } from './dto/reply-ticket.dto.js';
-import { ThreadQueryDto } from './dto/thread-query.dto.js';
-import { UpdateTicketStatusDto } from './dto/update-ticket-status.dto.js';
+import { RolesGuard } from '../auth/roles.guard.js';
+import { ChatImageInterceptor } from './chat-image.js';
+import { ChatService } from './chat.service.js';
+import {
+  ChatListQueryDto,
+  ChatMessagesQueryDto,
+  SendChatMessageDto,
+} from './dto/chat.dto.js';
 
-class AdminSupportQueryDto {
-  @IsOptional()
-  @IsIn(['all', ...TICKET_STATUSES])
-  status?: string;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(100)
-  search?: string;
-
-  @IsOptional()
-  @IsString()
-  @Matches(/^\d{1,4}$/)
-  page?: string;
-
-  @IsOptional()
-  @IsString()
-  @Matches(/^\d{1,4}$/)
-  limit?: string;
-}
-
+/** Support inbox. Chats are addressed by the customer's user ID. */
 @Controller('admin/support')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
 @Roles('admin')
 export class AdminSupportController {
-  constructor(private readonly support: SupportService) {}
+  constructor(private readonly chat: ChatService) {}
 
-  /** List/search support tickets. ?status=&search=&page=&limit= */
   @Get()
-  list(@Query() query: AdminSupportQueryDto) {
-    return this.support.list({
-      status: query.status,
+  list(@Query() query: ChatListQueryDto) {
+    return this.chat.listChats({
       search: query.search,
-      page: query.page === undefined ? undefined : Number(query.page),
-      limit: query.limit === undefined ? undefined : Number(query.limit),
+      unread: query.unread === 'true',
+      page: Number(query.page ?? 1),
+      limit: Number(query.limit ?? 30),
     });
   }
 
-  /** Tickets with a customer message no admin has opened. */
+  /** Number of customers with an unread message. */
   @Get('unread-count')
   async unread() {
-    return { unread_count: await this.support.unreadForAdmin() };
+    return { unread_count: await this.chat.unreadForAdmin() };
   }
 
-  @Get(':id')
-  detail(@Param('id', new ParseUUIDPipe()) id: string) {
-    return this.support.get(id);
-  }
-
-  /** Chat thread for a ticket (admin view). */
-  @Get(':id/messages')
-  listMessages(
-    @Param('id', new ParseUUIDPipe()) id: string,
-    @Query() query: ThreadQueryDto,
+  @Get(':userId/messages')
+  messages(
+    @Param('userId', new ParseUUIDPipe()) userId: string,
+    @Query() query: ChatMessagesQueryDto,
   ) {
-    return this.support.listMessagesAdmin(id, query.after);
+    return this.chat.adminMessages(userId, query);
   }
 
-  /** Reply to a ticket. Keeps the chat in progress unless a status is given. */
-  @Post(':id/reply')
-  reply(
-    @Param('id', new ParseUUIDPipe()) id: string,
+  /** Reply, or write to a customer first. */
+  @Post(':userId/messages')
+  @UseInterceptors(ChatImageInterceptor)
+  send(
+    @Param('userId', new ParseUUIDPipe()) userId: string,
     @Req() req: any,
-    @Body() dto: ReplyTicketDto,
+    @Body() dto: SendChatMessageDto,
+    @UploadedFile() image?: Express.Multer.File,
   ) {
-    return this.support.reply(id, req.user.id, dto);
-  }
-
-  @Patch(':id/status')
-  setStatus(
-    @Param('id', new ParseUUIDPipe()) id: string,
-    @Body() dto: UpdateTicketStatusDto,
-  ) {
-    return this.support.setStatus(id, dto.status);
+    return this.chat.sendAsAdmin(userId, req.user.id, dto, image);
   }
 }

@@ -546,9 +546,9 @@ export class DashboardService {
         .select('id', { count: 'exact', head: true })
         .eq('status', 'confirmed'),
       this.supabase.client
-        .from('support_tickets')
-        .select('id', { count: 'exact', head: true })
-        .in('status', ['open', 'in_progress']),
+        .from('support_chats')
+        .select('user_id', { count: 'exact', head: true })
+        .gt('unread_count', 0),
       this.supabase.client
         .from('coupons')
         .select('id', { count: 'exact', head: true })
@@ -571,7 +571,7 @@ export class DashboardService {
           (results[1].count ?? 0) +
           (results[2].count ?? 0),
       },
-      support: { open: results[3].count ?? 0 },
+      support: { unread: results[3].count ?? 0 },
       coupons: { active: results[4].count ?? 0 },
       notifications: { pending: results[5].count ?? 0 },
     };
@@ -630,10 +630,10 @@ export class DashboardService {
         .or(`code.ilike.${like},description.ilike.${like}`)
         .limit(5),
       this.supabase.client
-        .from('support_tickets')
-        .select('id, subject, status')
-        .or(`subject.ilike.${like},message.ilike.${like}`)
-        .order('created_at', { ascending: false })
+        .from('support_chats')
+        .select('user_id, name, email, last_message, unread_count')
+        .or(`name.ilike.${like},email.ilike.${like},last_message.ilike.${like}`)
+        .order('last_message_at', { ascending: false })
         .limit(5),
       this.supabase.client
         .from('banners')
@@ -681,11 +681,11 @@ export class DashboardService {
           href: `/coupons?search=${encodeURIComponent(row.code)}`,
         })),
         support: (support.data ?? []).map((row: any) => ({
-          id: row.id,
-          title: row.subject,
-          subtitle: 'Support ticket',
-          meta: row.status,
-          href: `/support?search=${row.id}`,
+          id: row.user_id,
+          title: row.name || row.email,
+          subtitle: row.last_message || 'Photo',
+          meta: row.unread_count ? `${row.unread_count} unread` : 'Read',
+          href: `/support?user=${row.user_id}`,
         })),
         banners: (banners.data ?? []).map((row: any) => ({
           id: row.id,

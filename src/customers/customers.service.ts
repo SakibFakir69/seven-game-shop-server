@@ -129,9 +129,10 @@ export class CustomersService {
         .eq('status', 'delivered')
         .limit(5000),
       this.supabase.client
-        .from('support_tickets')
+        .from('chat_messages')
         .select('id', { count: 'exact', head: true })
-        .eq('user_id', id),
+        .eq('user_id', id)
+        .eq('sender_role', 'customer'),
     ]);
 
     if (ordersCount.error) this.fail('Count customer orders', ordersCount.error);
@@ -139,7 +140,7 @@ export class CustomersService {
       this.fail('Sum customer orders', deliveredResult.error);
     }
     if (supportCount.error) {
-      this.fail('Count customer tickets', supportCount.error);
+      this.fail('Count customer messages', supportCount.error);
     }
 
     const deliveredOrders = deliveredResult.data ?? [];
@@ -154,7 +155,7 @@ export class CustomersService {
         totalOrders: ordersCount.count ?? 0,
         deliveredOrders: deliveredOrders.length,
         totalSpent,
-        supportTickets: supportCount.count ?? 0,
+        supportMessages: supportCount.count ?? 0,
       },
     };
   }
@@ -171,30 +172,6 @@ export class CustomersService {
       .range(from, to);
 
     if (error) this.fail('List customer orders', error);
-
-    return {
-      data,
-      pagination: {
-        page: safePage,
-        limit: safeLimit,
-        total: count ?? 0,
-        totalPages: count ? Math.ceil(count / safeLimit) : 0,
-      },
-    };
-  }
-
-  async listSupport(id: string, page?: number, limit?: number) {
-    await this.findCustomer(id);
-    const { safePage, safeLimit, from, to } = paginate(page, limit);
-
-    const { data, error, count } = await this.supabase.client
-      .from('support_tickets')
-      .select('*', { count: 'exact' })
-      .eq('user_id', id)
-      .order('created_at', { ascending: false })
-      .range(from, to);
-
-    if (error) this.fail('List customer support history', error);
 
     return {
       data,
