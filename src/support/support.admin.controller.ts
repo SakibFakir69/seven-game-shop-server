@@ -26,7 +26,7 @@ import {
 /** Support inbox. Chats are addressed by the customer's user ID. */
 @Controller('admin/support')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class AdminSupportController {
   constructor(private readonly chat: ChatService) {}
 

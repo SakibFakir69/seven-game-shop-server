@@ -63,7 +63,7 @@ class CustomerPageQueryDto {
 
 @Controller('admin/customers')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class CustomersController {
   constructor(private readonly customers: CustomersService) {}
 

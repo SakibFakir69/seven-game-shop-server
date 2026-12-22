@@ -84,9 +84,18 @@ export class OrderListQueryDto {
   limit?: string;
 }
 
+type AdminRole = 'admin' | 'super_admin';
+
+function actorFrom(req: any): { id: string; role: AdminRole } {
+  return {
+    id: req?.user?.id,
+    role: req?.user?.role === 'super_admin' ? 'super_admin' : 'admin',
+  };
+}
+
 @Controller('admin/orders')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class AdminOrderController {
   constructor(
     private readonly orders: OrderService,
@@ -135,7 +144,8 @@ export class AdminOrderController {
     @Param('id', new ParseUUIDPipe()) id: string,
     @Req() req: any,
   ) {
-    return this.orders.confirm(id, req.user.id);
+    const actor = actorFrom(req);
+    return this.orders.confirm(id, actor.id, actor.role);
   }
 
   /** Payment is fake/wrong — reject, no top-up happens. */
@@ -146,7 +156,8 @@ export class AdminOrderController {
     @Body() body: OrderActionDto,
   ) {
     // Actor identity must come from the verified JWT, never from the body.
-    return this.orders.reject(id, req.user.id, body.reason);
+    const actor = actorFrom(req);
+    return this.orders.reject(id, actor.id, body.reason, actor.role);
   }
 
   /** Admin has manually topped up the player's account -> mark delivered. */
@@ -156,9 +167,13 @@ export class AdminOrderController {
     @Req() req: any,
     @Body() body?: SupplierCheckDto,
   ) {
-    return this.orders.markDelivered(id, req.user.id, {
-      supplierChecked: body?.supplierChecked,
-    });
+    const actor = actorFrom(req);
+    return this.orders.markDelivered(
+      id,
+      actor.id,
+      { supplierChecked: body?.supplierChecked },
+      actor.role,
+    );
   }
 
   /** Submit (or safely retry) the confirmed order to the supplier for auto top-up. */
@@ -167,13 +182,15 @@ export class AdminOrderController {
     @Param('id', new ParseUUIDPipe()) id: string,
     @Req() req: any,
   ) {
-    return this.supplierOrders.submitForOrder(id, req.user.id);
+    const actor = actorFrom(req);
+    return this.supplierOrders.submitForOrder(id, actor.id, actor.role);
   }
 
   /** Pull the latest supplier status (webhook safety net). */
   @Post(':id/supplier-sync')
   syncSupplier(@Param('id', new ParseUUIDPipe()) id: string, @Req() req: any) {
-    return this.supplierOrders.syncOrderStatus(id, req.user.id);
+    const actor = actorFrom(req);
+    return this.supplierOrders.syncOrderStatus(id, actor.id, actor.role);
   }
 
   /** Admin couldn't complete the manual top-up. */
@@ -183,15 +200,21 @@ export class AdminOrderController {
     @Req() req: any,
     @Body() body: OrderActionDto,
   ) {
-    return this.orders.markFailed(id, req.user.id, body?.reason, {
-      supplierChecked: body?.supplierChecked,
-    });
+    const actor = actorFrom(req);
+    return this.orders.markFailed(
+      id,
+      actor.id,
+      body?.reason,
+      { supplierChecked: body?.supplierChecked },
+      actor.role,
+    );
   }
 
   /** Send a failed order to the supplier again (only if the old one failed). */
   @Post(':id/retry-supplier')
   retrySupplier(@Param('id', new ParseUUIDPipe()) id: string, @Req() req: any) {
-    return this.supplierOrders.retryFailedOrder(id, req.user.id);
+    const actor = actorFrom(req);
+    return this.supplierOrders.retryFailedOrder(id, actor.id, actor.role);
   }
 
   /** Record that a failed order's money was sent back to the customer. */
@@ -201,6 +224,7 @@ export class AdminOrderController {
     @Req() req: any,
     @Body() body: OrderRefundDto,
   ) {
-    return this.orders.markRefunded(id, req.user.id, body);
+    const actor = actorFrom(req);
+    return this.orders.markRefunded(id, actor.id, body, actor.role);
   }
 }

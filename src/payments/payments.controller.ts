@@ -70,7 +70,7 @@ class CheckTrxQueryDto {
 
 @Controller('admin/payments')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class PaymentsController {
   constructor(private readonly payments: PaymentsService) {}
 

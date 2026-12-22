@@ -32,7 +32,7 @@ class CompareQueryDto {
 /** Our RechargeGames account. Everything here is read-only. */
 @Controller('admin/supplier')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class SupplierAccountController {
   constructor(private readonly account: SupplierAccountService) {}
 
