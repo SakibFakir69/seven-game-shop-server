@@ -25,6 +25,8 @@ const NOT_FOUND: PlayerLookupResult = { ...UNAVAILABLE, status: 'not_found' };
 
 const FREE_FIRE = /^(ff|free-?fire)(-|$)/;
 
+const CODASHOP_URL = 'https://order-sg.codashop.com/initPayment.action';
+
 /** Our game slugs -> Neferbyte paths (https://neferbyte.com/docs/). */
 const NEFERBYTE_GAMES: Record<string, { path: string; server?: boolean }> = {
   mlbb: { path: 'mobile-legends', server: true },
@@ -58,7 +60,7 @@ const ENKA_GAMES: Record<string, string> = {
 /**
  * Finds the real in-game name behind a player ID.
  * Free without a key: Free Fire (the supplier's public check), Mobile Legends
- * (community API) and Genshin / Star Rail / ZZZ (Enka). The other games need a
+ * (Codashop's ID check, then a community API) and Genshin / Star Rail / ZZZ (Enka). The other games need a
  * NEFERBYTE_API_KEY; without it they are reported as unavailable.
  */
 @Injectable()
@@ -117,9 +119,69 @@ export class PlayerLookupService {
     if (!serverId) return UNAVAILABLE;
     // A shop that pays for the documented service should not depend on the
     // community one.
-    return (process.env.NEFERBYTE_API_KEY ?? '').trim()
-      ? this.checkNeferbyte(target.path, [playerId, serverId])
-      : this.checkMobileLegends(playerId, serverId);
+    if ((process.env.NEFERBYTE_API_KEY ?? '').trim()) {
+      return this.checkNeferbyte(target.path, [playerId, serverId]);
+    }
+    // Free: Codashop's own ID check first, the community API as a backup.
+    const coda = await this.checkCodashopMobileLegends(playerId, serverId);
+    return coda.status === 'unavailable'
+      ? this.checkMobileLegends(playerId, serverId)
+      : coda;
+  }
+
+  /**
+   * Codashop checks a Mobile Legends ID before a purchase and returns the
+   * in-game name. Free and widely used, but unofficial: any surprise answer
+   * is "could not check", never "wrong ID", so checkout is never blocked.
+   */
+  private async checkCodashopMobileLegends(
+    playerId: string,
+    serverId: string,
+  ): Promise<PlayerLookupResult> {
+    const form = new URLSearchParams({
+      'voucherPricePoint.id': '4150',
+      'voucherPricePoint.price': '1565.0',
+      'voucherPricePoint.variablePrice': '0',
+      'user.userId': playerId,
+      'user.zoneId': serverId,
+      voucherTypeName: 'MOBILE_LEGENDS',
+      shopLang: 'en_SG',
+    });
+    let body: Record<string, any> | null = null;
+    try {
+      const response = await fetch(CODASHOP_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: 'https://www.codashop.com',
+          Referer: 'https://www.codashop.com/',
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      const parsed: unknown = await response.json();
+      body = parsed && typeof parsed === 'object' ? (parsed as Record<string, any>) : null;
+    } catch (error) {
+      this.logger.warn(
+        `Codashop lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return UNAVAILABLE;
+    }
+    const name = body?.confirmationFields?.username ?? body?.result?.username;
+    if (!body?.errorCode && typeof name === 'string' && name.trim()) {
+      let decoded = name;
+      try {
+        decoded = decodeURIComponent(name.replace(/\+/g, ' '));
+      } catch {
+        decoded = name;
+      }
+      return this.found(decoded, body?.confirmationFields?.country);
+    }
+    if (body?.errorCode && /invalid|not found|tidak|wrong|incorrect/i.test(String(body.errorMsg ?? ''))) {
+      return NOT_FOUND;
+    }
+    return UNAVAILABLE;
   }
 
   private async getJson(

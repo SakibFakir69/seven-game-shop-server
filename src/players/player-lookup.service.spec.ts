@@ -63,13 +63,37 @@ describe('PlayerLookupService other games', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('looks up Mobile Legends for free without a key', async () => {
+  it('looks up Mobile Legends for free through Codashop', async () => {
     vi.stubEnv('NEFERBYTE_API_KEY', '');
-    const fetchMock = mockFetch({ body: { success: true, name: 'kenshin07', country: 'Indonesia' } });
+    const fetchMock = mockFetch({
+      body: { success: true, errorCode: '', confirmationFields: { username: 'Kenshin%2B07', country: 'ID' } },
+    });
+    await expect(new PlayerLookupService().lookup(MLBB, '1393323764', '15748')).resolves.toEqual({
+      status: 'found', username: 'Kenshin+07', region: 'ID',
+    });
+    expect(fetchMock.mock.calls[0][0]).toContain('codashop.com/initPayment.action');
+    const sent = new URLSearchParams(fetchMock.mock.calls[0][1].body);
+    expect(sent.get('user.userId')).toBe('1393323764');
+    expect(sent.get('user.zoneId')).toBe('15748');
+    expect(sent.get('voucherTypeName')).toBe('MOBILE_LEGENDS');
+  });
+
+  it('reports a Mobile Legends ID Codashop says is wrong', async () => {
+    vi.stubEnv('NEFERBYTE_API_KEY', '');
+    mockFetch({ body: { success: false, errorCode: '-100', errorMsg: 'Invalid user ID' } });
+    await expect(new PlayerLookupService().lookup(MLBB, '1', '1')).resolves.toMatchObject({ status: 'not_found' });
+  });
+
+  it('falls back to the community API when Codashop is down', async () => {
+    vi.stubEnv('NEFERBYTE_API_KEY', '');
+    const fetchMock = mockFetch(
+      { status: 503, body: { message: 'blocked' } },
+      { body: { success: true, name: 'kenshin07', country: 'Indonesia' } },
+    );
     await expect(new PlayerLookupService().lookup(MLBB, '1393323764', '15748')).resolves.toEqual({
       status: 'found', username: 'kenshin07', region: 'Indonesia',
     });
-    expect(fetchMock.mock.calls[0][0]).toMatch(/\/nickname\/ml\?id=1393323764&server=15748$/);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/nickname\/ml\?id=1393323764&server=15748$/);
   });
 
   it('does not call a Mobile Legends ID wrong when the free service crashes', async () => {
