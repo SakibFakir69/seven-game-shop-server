@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 
 import { randomBytes } from 'node:crypto';
-import { isSellablePackage } from '../pricing/package-region.js';
+import { isSellablePackage, loadExtraRegions } from '../pricing/package-region.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import {
@@ -240,9 +240,12 @@ export class OrderService {
       !data ||
       !data.is_active ||
       data.is_published === false ||
-      data.supplier_available === false ||
-      !isSellablePackage(data)
+      data.supplier_available === false
     ) {
+      throw new BadRequestException('Package is not available');
+    }
+    const extra = (await loadExtraRegions(this.supabase.client, [data.game_id])).get(data.game_id) ?? [];
+    if (!isSellablePackage(data, extra)) {
       throw new BadRequestException('Package is not available');
     }
     if (Number(data.selling_price) <= 0) {

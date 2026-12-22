@@ -1,4 +1,10 @@
-import { isSellablePackage, regionVerdict } from './package-region.js';
+import {
+  extraRegionsOf,
+  isSellablePackage,
+  normalizeRegion,
+  packageRegion,
+  regionVerdict,
+} from './package-region.js';
 import {
   BadRequestException,
   Injectable,
@@ -102,6 +108,15 @@ function findCategory(
 }
 
 
+/** A group's region id, the way it appears in product keys. */
+function groupRegion(group: RechargeGamesGroup | undefined): string {
+  return normalizeRegion(
+    [group?.slug, group?.region, group?.name].find(
+      (v) => typeof v === 'string' && v.trim(),
+    ),
+  );
+}
+
 function groupLabels(group: RechargeGamesGroup | undefined): string {
   return [group?.slug, group?.region, group?.name]
     .map((v) => (typeof v === 'string' ? v.trim() : ''))
@@ -115,10 +130,16 @@ function groupLabels(group: RechargeGamesGroup | undefined): string {
  */
 export function pickBangladeshGroups(
   groups: RechargeGamesGroup[],
+  extraRegions: string[] = [],
 ): RechargeGamesGroup[] {
-  // A group for another country is dropped; Bangladesh, global and
-  // unlabelled groups stay, and each product is checked again on its own.
-  return groups.filter((g) => regionVerdict([groupLabels(g)]) !== 'foreign');
+  // A group for another country is dropped unless an admin allowed it for
+  // this game; Bangladesh, global and unlabelled groups stay, and each
+  // product is checked again on its own.
+  return groups.filter(
+    (g) =>
+      extraRegions.includes(groupRegion(g)) ||
+      regionVerdict([groupLabels(g)]) !== 'foreign',
+  );
 }
 
 /** A storefront game is both switched on and published. */
@@ -461,7 +482,7 @@ export class PricingService {
       },
       // Bangladesh and global packages only.
       packages: ((packages ?? []) as any[])
-        .filter(isSellablePackage)
+        .filter((pkg) => isSellablePackage(pkg, extraRegionsOf(game)))
         .map((pkg) => this.decoratePackage(pkg, game)),
       supplier: this.supplierInfo(rechargeSupplier),
     };
@@ -910,12 +931,13 @@ export class PricingService {
   private normalizeProducts(
     category: RechargeGamesCategory,
     errors: string[],
+    extraRegions: string[] = [],
   ): NormalizedProduct[] {
     const out: NormalizedProduct[] = [];
     const seenInCategory = new Set<string>();
     const groups: RechargeGamesGroup[] =
       Array.isArray(category.groups) && category.groups.length > 0
-        ? pickBangladeshGroups(category.groups)
+        ? pickBangladeshGroups(category.groups, extraRegions)
         : [{ slug: null as any, products: category.products ?? [] }];
 
     for (const group of groups) {
@@ -944,7 +966,7 @@ export class PricingService {
           continue;
         }
         seenInCategory.add(key);
-        if (!isSellablePackage({ region, name, supplier_product_key: key })) {
+        if (!isSellablePackage({ region, name, supplier_product_key: key }, extraRegions)) {
           // Another country's package: never imported, and an existing copy
           // is discontinued below because its key is no longer seen.
           continue;
@@ -978,7 +1000,11 @@ export class PricingService {
     const now = new Date().toISOString();
     let localGame = game;
 
-    const products = this.normalizeProducts(category, summary.errors);
+    const products = this.normalizeProducts(
+      category,
+      summary.errors,
+      extraRegionsOf(localGame),
+    );
     const supplierListedProducts = [
       ...(category.products ?? []),
       ...(category.groups ?? []).flatMap((g) =>
@@ -1447,6 +1473,130 @@ export class PricingService {
         },
       });
     }
+  }
+
+  /**
+   * The regions the supplier sells this game in, and which of them the shop
+   * sells: Bangladesh and global always, other regions only when an admin
+   * allowed them for this game.
+   */
+  async supplierRegions(gameId: string) {
+    const game = await this.fetchGameRow(gameId);
+    const extra = extraRegionsOf(game);
+    const { data: packages, error } = await this.supabase.client
+      .from('packages')
+      .select('region, supplier_product_key, package_identifier, is_active, supplier_available')
+      .eq('game_id', gameId);
+    if (error) this.fail('Load game packages', error);
+
+    const local = new Map<string, { total: number; active: number }>();
+    for (const pkg of (packages ?? []) as any[]) {
+      const key = packageRegion(pkg) || '';
+      const entry = local.get(key) ?? { total: 0, active: 0 };
+      if (pkg.supplier_available !== false) entry.total += 1;
+      if (pkg.is_active && pkg.supplier_available !== false) entry.active += 1;
+      local.set(key, entry);
+    }
+
+    let supplierError: string | null = null;
+    const regions: Array<{
+      region: string;
+      label: string;
+      products: number;
+      outOfStock: number;
+      kind: 'bd' | 'global' | 'foreign' | 'unknown';
+      sold: boolean;
+      allowedByAdmin: boolean;
+      localPackages: number;
+      activePackages: number;
+    }> = [];
+
+    if (this.recharge.isConfigured()) {
+      try {
+        const slug = game.supplier_game_slug || game.slug;
+        const catalog = await this.recharge.fetchGame(slug);
+        const category = findCategory(catalog, slug);
+        if (!category) {
+          supplierError = `The supplier has no game "${slug}". Check the supplier game slug.`;
+        } else {
+          const groups: RechargeGamesGroup[] =
+            Array.isArray(category.groups) && category.groups.length > 0
+              ? category.groups
+              : [{ products: category.products ?? [] }];
+          for (const group of groups) {
+            const region = groupRegion(group);
+            const label =
+              [group?.name, group?.region, group?.slug].find(
+                (v) => typeof v === 'string' && v.trim(),
+              ) ?? 'No region';
+            const products = Array.isArray(group?.products) ? group.products : [];
+            const kind = region ? regionVerdict([groupLabels(group)]) : 'unknown';
+            const allowedByAdmin = Boolean(region) && extra.includes(region);
+            const counts = local.get(region) ?? { total: 0, active: 0 };
+            regions.push({
+              region,
+              label: String(label),
+              products: products.length,
+              outOfStock: products.filter((p: any) => p?.out_of_stock || p?.outOfStock).length,
+              kind,
+              sold: kind !== 'foreign' || allowedByAdmin,
+              allowedByAdmin,
+              localPackages: counts.total,
+              activePackages: counts.active,
+            });
+          }
+        }
+      } catch (err) {
+        supplierError =
+          err instanceof Error ? err.message : 'Could not load the supplier catalog.';
+      }
+    } else {
+      supplierError = 'The RechargeGames API key is not configured on the server.';
+    }
+
+    return {
+      game: { id: game.id, name: game.name, slug: game.slug },
+      extraRegions: extra,
+      regions,
+      supplierError,
+    };
+  }
+
+  /** Saves the extra regions sold for one game, then re-syncs it. */
+  async setExtraRegions(gameId: string, input: string[], actor?: PricingActor | null) {
+    const game = await this.fetchGameRow(gameId);
+    const regions = [...new Set(input.map(normalizeRegion).filter(Boolean))].slice(0, 20);
+    const before = extraRegionsOf(game);
+
+    const { error } = await this.supabase.client
+      .from('games')
+      .update({ extra_regions: regions, updated_at: new Date().toISOString() })
+      .eq('id', gameId);
+    if (error) {
+      if (/extra_regions/.test(String(error.message))) {
+        throw new BadRequestException(
+          'Run the migration 20261222020000_game_extra_regions.sql in Supabase first.',
+        );
+      }
+      this.fail('Save extra regions', error);
+    }
+
+    await this.logHistory({
+      gameId,
+      action: 'extra_regions_updated',
+      source: 'admin',
+      actorId: this.actorId(actor),
+      oldValues: { extraRegions: before },
+      newValues: { extraRegions: regions },
+      metadata: { gameName: game.name },
+    });
+
+    // Bring in (or discontinue) the packages of the changed regions now.
+    let sync: SyncSummary | null = null;
+    if (this.recharge.isConfigured() && (game.supplier_id || game.supplier_game_slug)) {
+      sync = await this.syncSupplier({ gameId }, actor).catch(() => null);
+    }
+    return { ...(await this.supplierRegions(gameId)), sync };
   }
 
   async syncSupplier(dto: SyncSupplierDto, actor?: PricingActor | null) {

@@ -6,6 +6,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   UseGuards,
@@ -17,6 +18,7 @@ import { Roles } from '../auth/roles.decorator.js';
 import {
   PricingHistoryQueryDto,
   SyncSupplierDto,
+  UpdateExtraRegionsDto,
   UpdatePackagePricingDto,
   UpdatePricingSettingsDto,
   UpdateUsdtRateDto,
@@ -58,6 +60,22 @@ export class PricingController {
     @Req() req: any,
   ) {
     return this.pricing.updateGameSettings(gameId, dto, actorFrom(req));
+  }
+
+  /** The supplier's regions for this game and which ones the shop sells. */
+  @Get('games/:gameId/regions')
+  getRegions(@Param('gameId', new ParseUUIDPipe()) gameId: string) {
+    return this.pricing.supplierRegions(gameId);
+  }
+
+  /** Sell extra regions for this game (besides Bangladesh and global). */
+  @Put('games/:gameId/regions')
+  setRegions(
+    @Param('gameId', new ParseUUIDPipe()) gameId: string,
+    @Body() dto: UpdateExtraRegionsDto,
+    @Req() req: any,
+  ) {
+    return this.pricing.setExtraRegions(gameId, dto.regions, actorFrom(req));
   }
 
   /** Sync one game from the supplier catalog. */

@@ -1,5 +1,7 @@
 import { Transform } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsBoolean,
   IsIn,
   IsNumber,
@@ -148,4 +150,17 @@ export class PricingHistoryQueryDto {
   @IsString()
   @Matches(/^\d{1,4}$/)
   limit?: string;
+}
+
+/** Other regions an admin sells for one game, besides Bangladesh and global. */
+export class UpdateExtraRegionsDto {
+  @IsArray()
+  @ArrayMaxSize(20, { message: 'At most 20 extra regions.' })
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/, {
+    each: true,
+    message: 'Region names may contain letters, numbers, spaces and . _ -',
+  })
+  regions!: string[];
 }

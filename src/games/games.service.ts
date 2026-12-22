@@ -6,7 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 
-import { isSellablePackage } from '../pricing/package-region.js';
+import { isSellablePackage, loadExtraRegions } from '../pricing/package-region.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { uploadPublicImage } from '../supabase/storage.util.js';
 import { PUBLIC_PACKAGE_FIELDS } from '../packages/packages.service.js';
@@ -128,8 +128,12 @@ export class GamesService {
 
     if (packageError) this.fail('List packages', packageError);
 
-    // Bangladesh-server and global packages only.
-    return { ...game, packages: ((packages ?? []) as any[]).filter(isSellablePackage) };
+    // Bangladesh-server and global packages, plus regions allowed for this game.
+    const extra = (await loadExtraRegions(this.supabase.client, [game.id])).get(game.id) ?? [];
+    return {
+      ...game,
+      packages: ((packages ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra)),
+    };
   }
 
   async update(id: string, dto: UpdateGameDto) {
