@@ -22,7 +22,7 @@ import { UpdateGameDto } from './dto/update-game.dto.js';
 import { GameOrderItemDto } from './dto/reorder-games.dto.js';
 
 export const PUBLIC_GAME_FIELDS =
-  'id, name, slug, description, image_url, is_active, display_order, requires_uid, requires_server_id, created_at, updated_at';
+  'id, name, slug, description, image_url, is_active, display_order, requires_uid, requires_server_id, requires_account, created_at, updated_at';
 
 @Injectable()
 export class GamesService {

@@ -1,3 +1,5 @@
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import { StripSecretsInterceptor } from './common/strip-secrets.interceptor.js';
 
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -63,5 +65,6 @@ import { SupportModule } from './support/support.module.js';
     SettingsModule,
     SupportModule,
   ],
+  providers: [{ provide: APP_INTERCEPTOR, useClass: StripSecretsInterceptor }],
 })
 export class AppModule {}

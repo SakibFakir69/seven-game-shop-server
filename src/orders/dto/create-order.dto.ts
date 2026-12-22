@@ -1,4 +1,5 @@
 import {
+  IsEmail,
   IsInt,
   IsOptional,
   IsString,
@@ -34,6 +35,19 @@ export class CreateOrderDto {
     message: 'serverId may only contain letters, numbers, spaces and . _ ( ) -',
   })
   serverId?: string;
+
+  /** Subscription packs: the customer's account email for the service. */
+  @IsOptional()
+  @IsEmail({}, { message: 'accountEmail must be a valid email address' })
+  @MaxLength(254)
+  accountEmail?: string;
+
+  /** Subscription packs: the account password. Stored encrypted, erased after the order. */
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  accountPassword?: string;
 
   /** Accepted for older clients but ignored; the server looks the name up. */
   @IsOptional()

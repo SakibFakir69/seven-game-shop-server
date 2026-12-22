@@ -113,16 +113,6 @@ function findCategory(
 }
 
 
-/** Subscriptions need the customer's account login, which the shop does not take yet. */
-function assertNotSubscription(slug: string, category: RechargeGamesCategory): void {
-  const inputs = Array.isArray(category.inputs) ? category.inputs : [];
-  if (inputs.some((i: any) => i?.name === 'account_email' || i?.name === 'account_password')) {
-    throw new BadRequestException(
-      `"${slug}" is a subscription that needs the customer's account login. Subscriptions are not supported yet.`,
-    );
-  }
-}
-
 /** Supplier list order: top-ups, then gift cards, then anything else. */
 function kindRank(kind: string | undefined): number {
   const k = (kind ?? 'topup').toLowerCase();
@@ -1638,7 +1628,6 @@ export class PricingService {
     const catalog = await this.recharge.fetchGame(slug, true);
     const category = findCategory(catalog, slug);
     if (!category) throw new BadRequestException(`RechargeGames has no game "${slug}".`);
-    assertNotSubscription(slug, category);
     const name = String(category.name || slug).trim().slice(0, 100) || slug;
 
     const { data: created, error } = await this.supabase.client
@@ -1686,6 +1675,7 @@ export class PricingService {
     let supplierId: string | null = null;
     let requiresServerId: boolean | null = null;
     let requiresUid = true;
+    let requiresAccount = false;
     if (slug) {
       if (!this.recharge.isConfigured()) {
         throw new BadRequestException('RechargeGames API key is not configured on the server.');
@@ -1708,13 +1698,16 @@ export class PricingService {
         throw new BadRequestException(`RechargeGames has no game "${slug}".`);
       }
       const inputs = Array.isArray(category.inputs) ? category.inputs : [];
-      assertNotSubscription(slug, category);
       requiresServerId = inputs.some((i: any) => i?.name === 'server_id');
+      // Subscriptions take the customer's account login instead of a player ID.
+      requiresAccount = inputs.some(
+        (i: any) => i?.name === 'account_email' || i?.name === 'account_password',
+      );
       // Gift cards and code-delivered packs ask for nothing: no player ID.
-      requiresUid = inputs.length === 0 && category.kind === 'giftcard'
+      requiresUid = requiresAccount
         ? false
         : inputs.length === 0
-          ? true
+          ? category.kind !== 'giftcard'
           : inputs.some((i: any) => i?.name === 'player_id');
       supplierId = (await this.getSupplierBySlug()).id;
     }
@@ -1726,6 +1719,7 @@ export class PricingService {
     };
     if (requiresServerId !== null) {
       updates.requires_uid = requiresUid;
+      updates.requires_account = requiresAccount;
       updates.requires_server_id = requiresServerId;
     }
     const { error } = await this.supabase.client.from('games').update(updates).eq('id', gameId);
@@ -1738,7 +1732,7 @@ export class PricingService {
       source: 'admin',
       actorId: this.actorId(actor),
       oldValues: { supplierGameSlug: game.supplier_game_slug ?? null },
-      newValues: { supplierGameSlug: slug, requiresServerId, requiresUid },
+      newValues: { supplierGameSlug: slug, requiresServerId, requiresUid, requiresAccount },
       metadata: { gameName: game.name },
     });
 

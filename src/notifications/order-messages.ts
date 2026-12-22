@@ -1,3 +1,5 @@
+import { deliveryOf } from '../orders/order-delivery.js';
+
 export type OrderEvent =
   | 'confirmed'
   | 'rejected'
@@ -8,12 +10,12 @@ export type OrderEvent =
 /** Customer-facing text. Never include supplier errors or admin details. */
 export function orderNotification(
   event: OrderEvent,
-  order: { id: string; order_number?: string | null; player_id?: string | null },
+  order: { id: string; order_number?: string | null; player_id?: string | null; notes?: unknown },
   detail?: string | null,
 ) {
   const name = `Order ${order.order_number ?? ''}`.trim();
-  // An order with no player ID is a gift card: its code waits on the order.
-  const isCode = 'player_id' in order && !order.player_id;
+  // Gift cards: the code waits on the order. Subscriptions: on the account.
+  const kind = 'player_id' in order ? deliveryOf(order) : 'player';
   const texts: Record<OrderEvent, [string, string]> = {
     confirmed: [
       'Payment confirmed',
@@ -23,9 +25,12 @@ export function orderNotification(
       'Payment rejected',
       `${name}: ${detail || 'your payment could not be verified'}. Contact support if you think this is a mistake.`,
     ],
-    delivered: isCode
-      ? ['Your code is ready', `${name}: open My Orders to see and copy your code.`]
-      : ['Top-up delivered', `${name} has been delivered.`],
+    delivered:
+      kind === 'code'
+        ? ['Your code is ready', `${name}: open My Orders to see and copy your code.`]
+        : kind === 'account'
+          ? ['Subscription activated', `${name}: your plan is active on your account. You can change your password now.`]
+          : ['Top-up delivered', `${name} has been delivered.`],
     refunded: [
       'Refund sent',
       `${name}: ${detail || 'your refund'} has been sent back to you.`,

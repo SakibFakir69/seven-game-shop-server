@@ -11,6 +11,8 @@ import {
 
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { orderNotification } from '../notifications/order-messages.js';
+import { decryptAccountLogin } from '../common/account-login.js';
+import { deliveryOf } from '../orders/order-delivery.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import {
   RechargeGamesApiError,
@@ -259,9 +261,21 @@ export class SupplierOrdersService {
         'Order must be confirmed before submitting the supplier top-up.',
       );
     }
-    // Gift cards and other code-delivered packs need no player ID.
-    if (!order.player_id && (await this.gameNeedsPlayerId(order.game_id))) {
+    // Gift cards and subscriptions need no player ID.
+    const delivery = deliveryOf(order);
+    if (
+      delivery !== 'account' &&
+      !order.player_id &&
+      (await this.gameNeedsPlayerId(order.game_id))
+    ) {
       throw new BadRequestException('Order has no player ID for supplier top-up.');
+    }
+    // Subscriptions carry the customer's account login, stored encrypted.
+    const login = delivery === 'account' ? decryptAccountLogin(order.account_login_enc) : null;
+    if (delivery === 'account' && !login) {
+      throw new BadRequestException(
+        'The account login for this subscription is missing, so it cannot be sent. Refund the order and ask the customer to order again.',
+      );
     }
     if (!this.recharge.isConfigured()) {
       throw new BadRequestException(
@@ -299,6 +313,8 @@ export class SupplierOrdersService {
       product: packageName,
       product_key: String(order.supplier_product_key),
       player_id: order.player_id ? String(order.player_id) : undefined,
+      account_email: login?.email,
+      account_password: login?.password,
       server_id:
         notes.serverId !== undefined && notes.serverId !== null && String(notes.serverId).trim()
           ? String(notes.serverId).trim()
@@ -670,6 +686,8 @@ export class SupplierOrdersService {
         updated_at: now,
       };
       if (deliveryNote) update.supplier_delivery_note = deliveryNote;
+      // The account login is no longer needed once delivered.
+      if (order.account_login_enc) update.account_login_enc = null;
 
       // Never upgrade a failed or rejected order automatically — those are
       // terminal states reached deliberately (manual rejection) or already

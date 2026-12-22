@@ -20,6 +20,12 @@ import {
 } from '../notifications/order-messages.js';
 import { PlayersService } from '../players/players.service.js';
 import { SupplierOrdersService } from '../pricing/supplier-orders.service.js';
+import { customerDelivery } from './order-delivery.js';
+import {
+  canEncryptAccountLogins,
+  encryptAccountLogin,
+  maskEmail,
+} from '../common/account-login.js';
 import type { CreateOrderDto } from './dto/create-order.dto.js';
 import type { SubmitPaymentDto } from './dto/submit-payment.dto.js';
 
@@ -80,6 +86,8 @@ export interface PaginatedOrders {
 }
 
 interface ResolvedOrderProduct {
+  /** player: top-up to a player ID; code: gift card code; account: subscription. */
+  delivery?: 'player' | 'code' | 'account';
   gameId: string | null;
   packageId: string | null;
   gameName: string;
@@ -230,7 +238,7 @@ export class OrderService {
     const { data, error } = await this.supabase.client
       .from('packages')
       .select(
-        'id, game_id, name, region, package_identifier, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, slug, supplier_game_slug, is_active, is_published, requires_uid, requires_server_id)',
+        'id, game_id, name, region, package_identifier, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, slug, supplier_game_slug, is_active, is_published, requires_uid, requires_server_id, requires_account)',
       )
       .eq('id', dto.packageId)
       .maybeSingle();
@@ -261,6 +269,19 @@ export class OrderService {
     }
     if (game.requires_server_id && !dto.serverId?.trim()) {
       throw new BadRequestException('Server ID is required for this game');
+    }
+    if (game.requires_account) {
+      if (!dto.accountEmail?.trim() || !dto.accountPassword) {
+        throw new BadRequestException(
+          'Enter the email and password of the account the subscription is for.',
+        );
+      }
+      if (!canEncryptAccountLogins()) {
+        throw new BadRequestException('Subscriptions are not available right now.');
+      }
+      if ((dto.quantity ?? 1) !== 1) {
+        throw new BadRequestException('A subscription can be bought one at a time.');
+      }
     }
     // The client also shows a name, but only this one is trusted and stored.
     const player = game.requires_uid
@@ -299,6 +320,7 @@ export class OrderService {
           : Number(data.profit_margin),
       pricingMode: data.pricing_mode ?? null,
       username: player?.username ?? null,
+      delivery: game.requires_account ? 'account' : game.requires_uid ? 'player' : 'code',
     };
   }
 
@@ -349,7 +371,14 @@ export class OrderService {
         order_number: orderNumber,
         status: 'pending',
         product_name: `${product.gameName} - ${product.packageName}`,
-        player_id: dto.playerId?.trim() ?? null,
+        player_id: product.delivery === 'player' ? (dto.playerId?.trim() ?? null) : null,
+        account_login_enc:
+          product.delivery === 'account'
+            ? encryptAccountLogin({
+                email: dto.accountEmail!.trim(),
+                password: dto.accountPassword!,
+              })
+            : null,
         quantity,
         amount: totalAmount,
         cost_price: totalCost,
@@ -369,6 +398,11 @@ export class OrderService {
           region: dto.region ?? null,
           serverId: dto.serverId ?? null,
           verifiedUsername: product.username,
+          // How the customer receives it: top-up to a player, a code, or
+          // activated on their own account (shown masked).
+          delivery: product.delivery,
+          accountEmail:
+            product.delivery === 'account' ? maskEmail(dto.accountEmail!.trim()) : null,
         }),
       })
       .select()
@@ -513,7 +547,7 @@ export class OrderService {
     if (!data) throw new NotFoundException('Order not found');
 
     const { supplier_delivery_note: note, ...order } = data as any;
-    return { ...order, delivery_codes: deliveryCodes(order, note) };
+    return { ...order, ...customerDelivery(order, note) };
   }
 
   /**
@@ -569,7 +603,7 @@ export class OrderService {
     return {
       data: ((data ?? []) as any[]).map(({ supplier_delivery_note: note, ...order }) => ({
         ...order,
-        delivery_codes: deliveryCodes(order, note),
+        ...customerDelivery(order, note),
       })),
       pagination: {
         page: safePage,
@@ -942,6 +976,8 @@ export class OrderService {
       .update({
         status: 'rejected',
         notes: JSON.stringify(notes),
+        // A rejected order is never sent: drop the subscription login.
+        account_login_enc: null,
         updated_at: new Date().toISOString(),
       })
       .eq('id', id)
@@ -1133,6 +1169,7 @@ export class OrderService {
     const { data, error } = await this.updateUnchanged(existing, {
       refund_status: 'refunded',
       refund_amount: amount,
+      account_login_enc: null,
       refund_reference: reference,
       refunded_at: now,
       refunded_by: adminId,
@@ -1166,21 +1203,4 @@ export class OrderService {
 
     return data;
   }
-}
-
-/**
- * Gift card codes for the customer who owns the order: only once it is
- * delivered, and only for code-delivered packs (no player ID). One per line.
- */
-export function deliveryCodes(
-  order: { status?: string | null; player_id?: string | null; refund_status?: string | null },
-  note: unknown,
-): string[] | null {
-  if (order.status !== 'delivered' || order.player_id || order.refund_status === 'refunded') return null;
-  if (typeof note !== 'string') return null;
-  const codes = note
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  return codes.length ? codes : null;
 }

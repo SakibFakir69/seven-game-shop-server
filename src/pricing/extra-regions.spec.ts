@@ -214,7 +214,7 @@ describe('extra regions per game', () => {
     }
   });
 
-  it('adds a gift card with no player ID, and refuses subscriptions', async () => {
+  it('adds a gift card with no player ID, and a subscription that takes an account login', async () => {
     const { db, service } = setup();
     db.games = [];
     const catalog = {
@@ -229,7 +229,7 @@ describe('extra regions per game', () => {
     await service.importSupplierGame('steam-us');
     expect(db.games[0]).toMatchObject({ slug: 'steam-us', requires_uid: false, requires_server_id: false });
 
-    await expect(service.importSupplierGame('crunchyroll')).rejects.toThrow(/Subscriptions are not supported yet/);
-    expect(db.games.map((g) => g.slug)).toEqual(['steam-us']);
+    await service.importSupplierGame('crunchyroll');
+    expect(db.games[1]).toMatchObject({ slug: 'crunchyroll', requires_uid: false, requires_account: true });
   });
 });

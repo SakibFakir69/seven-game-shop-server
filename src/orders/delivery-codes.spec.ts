@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { deliveryCodes } from './orders.service.js';
+import { deliveryCodes } from './order-delivery.js';
 
 describe('deliveryCodes', () => {
   it('gives the codes of a delivered gift card, one per line', () => {
@@ -28,5 +28,8 @@ describe('delivered notification', () => {
       title: 'Top-up delivered',
     });
     expect(orderNotification('delivered', { id: 'o', order_number: 'SGS-1' }).title).toBe('Top-up delivered');
+    expect(
+      orderNotification('delivered', { id: 'o', order_number: 'SGS-1', player_id: null, notes: JSON.stringify({ delivery: 'account' }) }).title,
+    ).toBe('Subscription activated');
   });
 });

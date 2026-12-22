@@ -57,6 +57,9 @@ export interface RechargeGamesOrderPayload {
   /** Required for top-ups; gift cards and code-delivered packs have none. */
   player_id?: string;
   server_id?: string;
+  /** Subscription packs: the customer's account login. */
+  account_email?: string;
+  account_password?: string;
   region?: string;
   quantity: number;
   buyer_ref: string;
@@ -379,11 +382,13 @@ export class RechargeGamesClient {
     const body: Record<string, unknown> = {
       product: payload.product,
       product_key: payload.product_key,
-      player_id: payload.player_id,
       quantity: payload.quantity,
       buyer_ref: payload.buyer_ref,
     };
+    if (payload.player_id) body.player_id = payload.player_id;
     if (payload.server_id) body.server_id = payload.server_id;
+    if (payload.account_email) body.account_email = payload.account_email;
+    if (payload.account_password) body.account_password = payload.account_password;
     if (payload.region) body.region = payload.region;
     if (payload.note) body.note = payload.note;
     if (payload.extra) body.extra = payload.extra;
