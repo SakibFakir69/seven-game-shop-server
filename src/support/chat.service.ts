@@ -165,6 +165,7 @@ export class ChatService {
       await this.notifications?.notifyUser(userId, {
         title: 'New message from support',
         message: message.body?.slice(0, 200) ?? 'Support sent you a photo.',
+        actionUrl: '/dashboard/help',
       });
     }
     return message;

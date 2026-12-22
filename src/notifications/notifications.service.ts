@@ -24,6 +24,8 @@ export interface PersonalNotification {
   message: string;
   type?: 'info' | 'alert';
   orderId?: string | null;
+  /** Same-site path the notification opens, e.g. /dashboard/help. */
+  actionUrl?: string | null;
 }
 
 /** Internal fields (author, owner) are not sent to customers. */
@@ -69,6 +71,7 @@ export class NotificationsService {
         status: 'sent',
         sent_at: new Date().toISOString(),
         order_id: input.orderId ?? null,
+        action_url: input.actionUrl ?? null,
       });
       if (error) throw new Error(error.message);
     } catch (error) {
