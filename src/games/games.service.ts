@@ -115,7 +115,9 @@ export class GamesService {
     if (error) this.fail('Fetch game', error);
     if (!game) throw new NotFoundException('Game not found');
 
-    const { data: packages, error: packageError } = await this.supabase.client
+    // Packages and the game's extra regions load together.
+    const [{ data: packages, error: packageError }, extraByGame] = await Promise.all([
+      this.supabase.client
       .from('packages')
       .select(PUBLIC_PACKAGE_FIELDS)
       .eq('game_id', game.id)
@@ -124,12 +126,14 @@ export class GamesService {
       .eq('supplier_available', true)
       .gt('selling_price', 0)
       .order('display_order', { ascending: true })
-      .order('created_at', { ascending: true });
+      .order('created_at', { ascending: true }),
+      loadExtraRegions(this.supabase.client, [game.id]),
+    ]);
 
     if (packageError) this.fail('List packages', packageError);
 
     // Bangladesh-server and global packages, plus regions allowed for this game.
-    const extra = (await loadExtraRegions(this.supabase.client, [game.id])).get(game.id) ?? [];
+    const extra = extraByGame.get(game.id) ?? [];
     return {
       ...game,
       packages: ((packages ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra)),

@@ -24,11 +24,18 @@ export class RolesGuard implements CanActivate {
       throw new ForbiddenException('Not authenticated');
     }
 
-    const { data, error } = await getSupabaseAdmin()
-      .from('users')
-      .select('role, status, is_deleted, name, email')
-      .eq('id', userId)
-      .maybeSingle();
+    // The auth strategy already loaded this row; read it only when missing.
+    let data = req.user?.profile ?? null;
+    let error: unknown = null;
+    if (!data) {
+      const result = await getSupabaseAdmin()
+        .from('users')
+        .select('role, status, is_deleted, name, email')
+        .eq('id', userId)
+        .maybeSingle();
+      data = result.data;
+      error = result.error;
+    }
 
     if (error || !data || data.is_deleted || data.status !== 'active') {
       throw new ForbiddenException('User not found');

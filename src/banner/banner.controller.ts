@@ -31,6 +31,7 @@ import { RolesGuard } from '../auth/roles.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
 
 import { BannersService } from './banner.service.js';
+import { PublicCache } from '../common/public-cache.js';
 
 const imageUploadOptions = {
   storage: memoryStorage(),
@@ -110,6 +111,7 @@ export class BannersController {
 
   // Public — homepage storefront
   @Get('active')
+  @PublicCache(60)
   getActive() {
     return this.bannersService.getActiveBanners();
   }

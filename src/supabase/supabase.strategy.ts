@@ -92,17 +92,10 @@ export class SupabaseStrategy implements passport.Strategy {
   async validate(payload: SupabaseJwtPayload) {
     // Fail closed for deactivated/deleted accounts. A missing profile row is
     // allowed so brand-new users can still complete POST /users/sync.
-    const { data, error } = await this.supabase.client
-      .from('users')
-      .select('is_deleted, status')
-      .eq('id', payload.sub)
-      .maybeSingle();
+    // The same row carries the role, so RolesGuard needs no second query.
+    const profile = await loadProfile(this.supabase, payload.sub!);
 
-    if (error) {
-      throw new UnauthorizedException('Account validation failed');
-    }
-
-    if (data && (data.is_deleted || data.status !== 'active')) {
+    if (profile && (profile.is_deleted || profile.status !== 'active')) {
       throw new UnauthorizedException('This account has been deactivated.');
     }
 
@@ -111,6 +104,53 @@ export class SupabaseStrategy implements passport.Strategy {
       email: payload.email,
       role: payload.role,
       user_metadata: payload.user_metadata, // carries Google name/avatar/picture
+      profile,
     };
   }
+}
+
+export interface AuthProfile {
+  role: string | null;
+  status: string | null;
+  is_deleted: boolean;
+  name: string | null;
+  email: string | null;
+}
+
+/**
+ * A short per-instance cache of each user's profile row. Every signed-in
+ * request needs it, and a warm serverless instance often serves the same
+ * user many times a minute. A block or role change takes effect within
+ * PROFILE_TTL_MS.
+ */
+const PROFILE_TTL_MS = 15_000;
+const profiles = new Map<string, { at: number; profile: AuthProfile | null }>();
+
+async function loadProfile(
+  supabase: SupabaseService,
+  userId: string,
+): Promise<AuthProfile | null> {
+  const now = Date.now();
+  const cached = profiles.get(userId);
+  if (cached && now - cached.at < PROFILE_TTL_MS) return cached.profile;
+
+  const { data, error } = await supabase.client
+    .from('users')
+    .select('role, status, is_deleted, name, email')
+    .eq('id', userId)
+    .maybeSingle();
+  if (error) throw new UnauthorizedException('Account validation failed');
+
+  const profile = (data as AuthProfile | null) ?? null;
+  // A missing row is not cached: the user may be signing up right now.
+  if (profile) {
+    if (profiles.size > 5000) profiles.clear();
+    profiles.set(userId, { at: now, profile });
+  }
+  return profile;
+}
+
+/** Drops a cached profile, after an admin changes the user's role or status. */
+export function forgetProfile(userId: string): void {
+  profiles.delete(userId);
 }

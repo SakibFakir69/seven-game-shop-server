@@ -8,6 +8,7 @@ import {
 
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { CUSTOMER_STATUSES } from './dto/update-customer-status.dto.js';
+import { forgetProfile } from '../supabase/supabase.strategy.js';
 
 export interface CustomerListFilters {
   search?: string;
@@ -198,6 +199,7 @@ export class CustomersService {
       .maybeSingle();
 
     if (error) this.fail('Update customer status', error);
+    forgetProfile(id);
     if (!data) throw new NotFoundException('Customer not found');
     return data;
   }

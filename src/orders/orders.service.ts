@@ -302,8 +302,15 @@ export class OrderService {
 
   /** Step 1: customer confirms what they're buying -> pending order + payment instructions */
   async createPending(dto: CreateOrderDto, userId: string) {
-    await this.assertCanOrder(userId);
-    const product = await this.resolveOrderProduct(dto);
+    // The per-customer limits and the package lookup run together; a limit
+    // error still wins over a package error.
+    const [limits, lookup] = await Promise.allSettled([
+      this.assertCanOrder(userId),
+      this.resolveOrderProduct(dto),
+    ]);
+    if (limits.status === 'rejected') throw limits.reason;
+    if (lookup.status === 'rejected') throw lookup.reason;
+    const product = lookup.value;
     // Defensive clamp: class-validator already enforces 1-50, but this keeps
     // the stored totals sane if the service is ever called directly.
     const quantity = Math.min(Math.max(Math.trunc(dto.quantity ?? 1), 1), 50);

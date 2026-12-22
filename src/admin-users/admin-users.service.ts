@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 
 import { SupabaseService } from '../supabase/supabase.service.js';
+import { forgetProfile } from '../supabase/supabase.strategy.js';
 
 export interface CreateAdminInput {
   email: string;
@@ -202,6 +203,7 @@ export class AdminUsersService {
       .select('id, email, name, avatar_url, role, status, is_deleted, created_at, updated_at')
       .maybeSingle();
     if (error) this.fail('update', error);
+    forgetProfile(id);
     if (!data) throw new NotFoundException('Admin user not found');
     return data;
   }
@@ -241,6 +243,7 @@ export class AdminUsersService {
       })
       .eq('id', id);
     if (error) this.fail('delete', error);
+    forgetProfile(id);
     return { deleted: true, id };
   }
 }

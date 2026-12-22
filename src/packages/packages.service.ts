@@ -214,31 +214,34 @@ export class PackagesService {
   }
 
   async listActiveForGame(gameId: string) {
-    const { data: game, error: gameError } = await this.supabase.client
-      .from('games')
-      .select('id, is_active, is_published')
-      .eq('id', gameId)
-      .maybeSingle();
+    // The game check, its packages and its extra regions load together.
+    const [gameResult, packagesResult, extraByGame] = await Promise.all([
+      this.supabase.client
+        .from('games')
+        .select('id, is_active, is_published')
+        .eq('id', gameId)
+        .maybeSingle(),
+      this.supabase.client
+        .from('packages')
+        .select(PUBLIC_PACKAGE_FIELDS)
+        .eq('game_id', gameId)
+        .eq('is_active', true)
+        .eq('is_published', true)
+        .eq('supplier_available', true)
+        .gt('selling_price', 0)
+        .order('display_order', { ascending: true })
+        .order('created_at', { ascending: true }),
+      loadExtraRegions(this.supabase.client, [gameId]),
+    ]);
 
-    if (gameError) this.fail('Fetch game', gameError);
+    const game = gameResult.data;
+    if (gameResult.error) this.fail('Fetch game', gameResult.error);
     if (!game || !game.is_active || game.is_published === false) {
       throw new NotFoundException('Game not found');
     }
-
-    const { data, error } = await this.supabase.client
-      .from('packages')
-      .select(PUBLIC_PACKAGE_FIELDS)
-      .eq('game_id', gameId)
-      .eq('is_active', true)
-      .eq('is_published', true)
-      .eq('supplier_available', true)
-      .gt('selling_price', 0)
-      .order('display_order', { ascending: true })
-      .order('created_at', { ascending: true });
-
-    if (error) this.fail('List packages', error);
-    const extra = (await loadExtraRegions(this.supabase.client, [gameId])).get(gameId) ?? [];
-    return ((data ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra));
+    if (packagesResult.error) this.fail('List packages', packagesResult.error);
+    const extra = extraByGame.get(gameId) ?? [];
+    return ((packagesResult.data ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra));
   }
 
   /**
