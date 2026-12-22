@@ -8,7 +8,7 @@ function setup(
   options: { pkg?: Row; games?: Row[]; categories?: Row[] } = {},
 ) {
   const db: Record<string, Row[]> = {
-    suppliers: [{ id: 'sup', slug: 'rechargegames' }],
+    suppliers: [{ id: 'sup', slug: 'rechargegames', usdt_rate: 100 }],
     games: options.games ?? [
       {
         id: 'g1',
@@ -86,14 +86,14 @@ describe('PricingService sync: manual packages below cost', () => {
   });
 });
 
-describe('PricingService exchange rate change', () => {
+describe('PricingService USDT rate change', () => {
   it('stops selling a manual package that the new rate pushes below cost', async () => {
     const { db, service, pkg } = setup();
-    // Only the package side effects matter here, not the response shape.
-    vi.spyOn(service, 'getGamePricing').mockResolvedValue({} as never);
 
-    await service.updateGameSettings('g1', { exchangeRate: 150 });
+    const result = await service.setRate(150, { id: 'admin-1' });
 
+    expect(result).toEqual({ usdtRate: 150, recalculated: 0 });
+    expect(db.suppliers[0].usdt_rate).toBe(150);
     expect(pkg).toMatchObject({ price: 150, selling_price: 110, is_active: false, is_published: false });
     expect(db.pricing_history.some((row) => row.action === 'package_deactivated_below_cost')).toBe(true);
   });

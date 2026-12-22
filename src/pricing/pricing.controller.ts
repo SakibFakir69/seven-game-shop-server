@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Get,
@@ -20,6 +19,7 @@ import {
   SyncSupplierDto,
   UpdatePackagePricingDto,
   UpdatePricingSettingsDto,
+  UpdateUsdtRateDto,
 } from './dto/pricing.dto.js';
 import { PricingService, type PricingActor } from './pricing.service.js';
 
@@ -50,7 +50,7 @@ export class PricingController {
     return this.pricing.getGamePricing(gameId);
   }
 
-  /** Update per-game FX rate, margin, supplier, default mode, visibility. */
+  /** Update the game's profit margin, default mode and visibility. */
   @Patch('games/:gameId/settings')
   updateSettings(
     @Param('gameId', new ParseUUIDPipe()) gameId: string,
@@ -85,27 +85,21 @@ export class PricingController {
     return this.pricing.syncSupplier(dto, actorFrom(req));
   }
 
-  /** Supplier connection status + linked game/package counts. */
-  @Get('supplier/overview')
-  supplierOverview() {
-    return this.pricing.getSupplierOverview();
-  }
-
   /** Connection status / API key + webhook secret presence (never values). */
   @Get('supplier/health')
   supplierHealth() {
     return this.pricing.checkSupplierHealth();
   }
 
-  /** Safe server-side preview of the supplier catalog (no key exposed). */
-  @Get('supplier/catalog')
-  supplierCatalog(@Query('game') game?: string) {
-    if (game !== undefined && game !== '') {
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(game)) {
-        throw new BadRequestException('Invalid supplier game slug');
-      }
-    }
-    return this.pricing.previewSupplierCatalog(game || undefined);
+  /** The one USDT -> BDT rate used for every RechargeGames price. */
+  @Get('rate')
+  rate() {
+    return this.pricing.getRate();
+  }
+
+  @Patch('rate')
+  setRate(@Body() dto: UpdateUsdtRateDto, @Req() req: any) {
+    return this.pricing.setRate(dto.usdtRate, actorFrom(req));
   }
 
   /** Pricing audit trail with game/package joins. */

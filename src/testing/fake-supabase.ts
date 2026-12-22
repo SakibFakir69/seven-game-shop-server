@@ -42,7 +42,14 @@ function parseCondition(condition: string): Test {
 export function createFakeSupabase(
   db: Record<string, Row[]>,
   options: { failOn?: (table: string, mode: Mode, payload: any) => boolean } = {},
-): SupabaseService {
+): SupabaseService & { files: Map<string, any> } {
+  // Postgres keeps microseconds, so two inserts never share a time there.
+  let lastCreatedAt = 0;
+  const nextCreatedAt = () => {
+    lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+    return new Date(lastCreatedAt).toISOString();
+  };
+
   function from(table: string) {
     let mode: Mode = 'select';
     let payload: Row | Row[] | null = null;
@@ -93,7 +100,7 @@ export function createFakeSupabase(
         const inserted = items.map((item) => ({
           // Columns the real tables fill in by default.
           id: `fake-${tableRows().length + 1}`,
-          created_at: new Date().toISOString(),
+          created_at: nextCreatedAt(),
           ...item,
         }));
         tableRows().push(...inserted);
@@ -147,6 +154,7 @@ export function createFakeSupabase(
       neq: (column: string, value: any) => compare(column, (v) => v !== value),
       gt: (column: string, value: any) => compare(column, (v) => v > value),
       gte: (column: string, value: any) => compare(column, (v) => v >= value),
+      lt: (column: string, value: any) => compare(column, (v) => v < value),
       lte: (column: string, value: any) => compare(column, (v) => v <= value),
       order: (column: string, orderOptions?: { ascending?: boolean }) => {
         orders.push({ column, ascending: orderOptions?.ascending !== false });
@@ -174,6 +182,7 @@ export function createFakeSupabase(
         filters.push({ column, value, op: 'is' });
         return chain;
       },
+      not: (column: string, _operator: 'is', _value: null) => compare(column, () => true),
       in: (column: string, value: any[]) => {
         filters.push({ column, value, op: 'in' });
         return chain;
@@ -214,5 +223,25 @@ export function createFakeSupabase(
     return chain;
   }
 
-  return { client: { from } } as unknown as SupabaseService;
+  const files = new Map<string, unknown>();
+  const storage = {
+    from: (bucket: string) => ({
+      upload: async (path: string, body: unknown, uploadOptions: unknown) => {
+        files.set(`${bucket}/${path}`, { body, options: uploadOptions });
+        return { data: { path }, error: null };
+      },
+      remove: async (paths: string[]) => {
+        for (const path of paths) files.delete(`${bucket}/${path}`);
+        return { data: null, error: null };
+      },
+      createSignedUrls: async (paths: string[]) => ({
+        data: paths.map((path) => ({ path, signedUrl: `https://signed.test/${path}`, error: null })),
+        error: null,
+      }),
+    }),
+  };
+
+  return { client: { from, storage }, files } as unknown as SupabaseService & {
+    files: Map<string, any>;
+  };
 }

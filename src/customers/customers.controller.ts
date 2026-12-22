@@ -98,19 +98,6 @@ export class CustomersController {
     );
   }
 
-  /** Customer support history. */
-  @Get(':id/support')
-  support(
-    @Param('id', new ParseUUIDPipe()) id: string,
-    @Query() query: CustomerPageQueryDto,
-  ) {
-    return this.customers.listSupport(
-      id,
-      query.page === undefined ? undefined : Number(query.page),
-      query.limit === undefined ? undefined : Number(query.limit),
-    );
-  }
-
   /** Update account status (active / blocked / suspended). */
   @Patch(':id/status')
   setStatus(

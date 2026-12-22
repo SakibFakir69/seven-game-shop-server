@@ -37,9 +37,17 @@ describe('GamesService storefront visibility', () => {
     expect(game).toMatchObject({ is_active: true, is_published: true });
   });
 
-  it('does not publish an imported game when an edit leaves it active', async () => {
-    const { game, service } = build({ is_active: true, is_published: false });
-    await service.update('g1', { name: 'Renamed', isActive: true });
-    expect(game).toMatchObject({ name: 'Renamed', is_published: false });
+  it('does not publish an inactive game when an edit does not switch it on', async () => {
+    const { game, service } = build({ is_active: false, is_published: false });
+    await service.update('g1', { name: 'Renamed' });
+    expect(game).toMatchObject({ name: 'Renamed', is_active: false, is_published: false });
+  });
+
+  it('keeps active and published together', async () => {
+    const { game, service } = build({ is_active: true, is_published: true });
+    await service.setActive('g1', false);
+    expect(game).toMatchObject({ is_active: false, is_published: false });
+    await service.update('g1', { isActive: true });
+    expect(game).toMatchObject({ is_active: true, is_published: true });
   });
 });
