@@ -30,12 +30,6 @@ export class UpdatePricingSettingsDto {
   supplierGameSlug?: string | null;
 
   @IsOptional()
-  @IsNumber({ maxDecimalPlaces: 4 })
-  @Min(0.0001)
-  @Max(1_000_000)
-  exchangeRate?: number | null;
-
-  @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   @Max(1000)
@@ -52,6 +46,14 @@ export class UpdatePricingSettingsDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+}
+
+/** The one USDT -> BDT rate used for every RechargeGames price. */
+export class UpdateUsdtRateDto {
+  @IsNumber({ maxDecimalPlaces: 4 })
+  @Min(0.0001)
+  @Max(1000)
+  usdtRate!: number;
 }
 
 export class UpdatePackagePricingDto {

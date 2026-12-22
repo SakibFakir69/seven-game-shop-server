@@ -137,12 +137,9 @@ export class GamesService {
     if (dto.slug !== undefined) updateData.slug = dto.slug;
     if (dto.description !== undefined) updateData.description = dto.description;
     if (dto.imageUrl !== undefined) updateData.image_url = dto.imageUrl;
-    if (dto.isActive !== undefined) updateData.is_active = dto.isActive;
-    if (dto.isActive) {
-      // Publish only when this edit switches the game on. Imported games are
-      // active but unpublished, and saving their form must not release them.
-      const existing = await this.findOne(id);
-      if (existing.is_active === false) updateData.is_published = true;
+    if (dto.isActive !== undefined) {
+      updateData.is_active = dto.isActive;
+      updateData.is_published = dto.isActive;
     }
     if (dto.displayOrder !== undefined) updateData.display_order = dto.displayOrder;
     if (dto.requiresUid !== undefined) updateData.requires_uid = dto.requiresUid;
@@ -177,9 +174,9 @@ export class GamesService {
     const { data, error } = await this.supabase.client
       .from('games')
       .update({
+        // Active and published move together, so a game is on sale or not.
         is_active: isActive,
-        // The storefront needs both flags, so activating must also publish.
-        ...(isActive ? { is_published: true } : {}),
+        is_published: isActive,
         updated_at: new Date().toISOString(),
       })
       .eq('id', id)

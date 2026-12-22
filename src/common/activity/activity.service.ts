@@ -26,11 +26,58 @@ export interface ActivityListFilters {
   limit?: number;
 }
 
+/** Activity logs, pricing history and webhook receipts are kept this long. */
+export const LOG_RETENTION_DAYS = 30;
+const PURGE_EVERY_MS = 60 * 60 * 1000;
+const PURGED_TABLES: Array<{ table: string; column: string }> = [
+  { table: 'activity_logs', column: 'created_at' },
+  { table: 'pricing_history', column: 'created_at' },
+  { table: 'supplier_webhook_events', column: 'received_at' },
+];
+
 @Injectable()
 export class ActivityService {
   private readonly logger = new Logger(ActivityService.name);
+  private lastPurgeAt = 0;
 
   constructor(private readonly supabase: SupabaseService) {}
+
+  /**
+   * Deletes logs older than LOG_RETENTION_DAYS. Uses the database function
+   * when it exists and falls back to plain deletes. Never throws.
+   */
+  async purgeOldLogs(days = LOG_RETENTION_DAYS): Promise<{ purged: boolean }> {
+    this.lastPurgeAt = Date.now();
+    try {
+      const { error } = await this.supabase.client.rpc('purge_old_logs', {
+        keep_days: days,
+      });
+      if (!error) return { purged: true };
+      const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+      let ok = true;
+      for (const { table, column } of PURGED_TABLES) {
+        const result = await this.supabase.client
+          .from(table)
+          .delete()
+          .lt(column, cutoff);
+        if (result.error) {
+          ok = false;
+          this.logger.warn(`Purge ${table} failed: ${result.error.message}`);
+        }
+      }
+      return { purged: ok };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Log purge failed: ${message}`);
+      return { purged: false };
+    }
+  }
+
+  /** At most once an hour per server instance. */
+  private async purgeIfDue(): Promise<void> {
+    if (Date.now() - this.lastPurgeAt < PURGE_EVERY_MS) return;
+    await this.purgeOldLogs();
+  }
 
   /** Best-effort audit logging: never fail the caller's action. */
   async logSafe(input: ActivityInput): Promise<void> {
@@ -59,6 +106,7 @@ export class ActivityService {
   }
 
   async list(filters: ActivityListFilters = {}) {
+    await this.purgeIfDue();
     const safeLimit = Number.isFinite(filters.limit)
       ? Math.min(Math.max(Math.trunc(filters.limit!), 1), 100)
       : 30;
@@ -123,6 +171,7 @@ export class ActivityService {
         total: count ?? 0,
         totalPages: count ? Math.ceil(count / safeLimit) : 0,
       },
+      retentionDays: LOG_RETENTION_DAYS,
       stats: {
         last24h: todayResult.count ?? 0,
         last7d: weekResult.count ?? 0,

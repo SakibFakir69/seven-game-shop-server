@@ -26,6 +26,7 @@ function makeDb(): FakeDb {
         slug: 'rechargegames',
         api_base_url: 'https://api.rechargegame.games',
         is_active: true,
+        usdt_rate: 120,
       },
     ],
     games: [
@@ -359,13 +360,14 @@ describe('PricingService package pricing', () => {
 describe('PricingService game settings', () => {
   it('recalculates AUTO packages and never overwrites MANUAL selling prices', async () => {
     const { db, service } = setup();
+    await service.setRate(130, { id: 'admin-1' });
     const result = await service.updateGameSettings(
       'game-1',
-      { exchangeRate: 130, profitMargin: 10 },
+      { profitMargin: 10 },
       { id: 'admin-1' },
     );
 
-    expect(result.game.exchange_rate).toBe(130);
+    expect(result.game.exchange_rate).toBeUndefined();
     expect(result.game.profit_margin).toBe(10);
 
     const auto = result.packages.find((pkg: Row) => pkg.id === 'pkg-auto');

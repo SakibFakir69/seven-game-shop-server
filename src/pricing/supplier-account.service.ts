@@ -118,6 +118,99 @@ function brief(order: ShopOrder | undefined) {
     : null;
 }
 
+export interface SpendMonth {
+  month: string;
+  orders: number;
+  delivered: number;
+  failed: number;
+  cost_usdt: number;
+  cost_bdt: number;
+  revenue_bdt: number;
+  profit_bdt: number;
+}
+
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+
+/** `YYYY-MM` in Bangladesh time. */
+export function dhakaMonth(value: string | Date): string {
+  const time = new Date(value).getTime() + DHAKA_OFFSET_MS;
+  return new Date(time).toISOString().slice(0, 7);
+}
+
+function emptyMonth(month: string): SpendMonth {
+  return {
+    month,
+    orders: 0,
+    delivered: 0,
+    failed: 0,
+    cost_usdt: 0,
+    cost_bdt: 0,
+    revenue_bdt: 0,
+    profit_bdt: 0,
+  };
+}
+
+function money(value: number, places = 2): number {
+  const factor = 10 ** places;
+  return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+/** Supplier orders per month. Cost and revenue count delivered orders only. */
+export function summariseSpend(rows: any[], months: string[]): SpendMonth[] {
+  const byMonth = new Map(months.map((m) => [m, emptyMonth(m)]));
+  for (const row of rows) {
+    const at = row.supplier_submitted_at ?? row.created_at;
+    if (!at) continue;
+    const entry = byMonth.get(dhakaMonth(at));
+    if (!entry) continue;
+    entry.orders += 1;
+    if (row.status === 'delivered') {
+      entry.delivered += 1;
+      const snapshot =
+        row.pricing_snapshot && typeof row.pricing_snapshot === 'object'
+          ? row.pricing_snapshot
+          : {};
+      const quantity = Number(row.quantity) || Number(snapshot.quantity) || 1;
+      const unitUsdt = Number(snapshot.supplierPrice);
+      if (Number.isFinite(unitUsdt)) entry.cost_usdt += unitUsdt * quantity;
+      const cost = Number(row.cost_price) || 0;
+      const revenue = Number(row.amount) || 0;
+      entry.cost_bdt += cost;
+      entry.revenue_bdt += revenue;
+      entry.profit_bdt += revenue - cost;
+    } else if (row.status === 'failed' || row.supplier_status === 'failed') {
+      entry.failed += 1;
+    }
+  }
+  return months.map((m) => {
+    const entry = byMonth.get(m)!;
+    return {
+      ...entry,
+      cost_usdt: money(entry.cost_usdt, 4),
+      cost_bdt: money(entry.cost_bdt),
+      revenue_bdt: money(entry.revenue_bdt),
+      profit_bdt: money(entry.profit_bdt),
+    };
+  });
+}
+
+/** The last `count` months, newest first, in Bangladesh time. */
+export function lastMonths(count: number, now = new Date()): string[] {
+  const current = dhakaMonth(now);
+  let year = Number(current.slice(0, 4));
+  let month = Number(current.slice(5, 7));
+  const out: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    out.push(`${year}-${String(month).padStart(2, '0')}`);
+    month -= 1;
+    if (month === 0) {
+      month = 12;
+      year -= 1;
+    }
+  }
+  return out;
+}
+
 /** Read-only view of our RechargeGames account for admins. */
 @Injectable()
 export class SupplierAccountService {
@@ -173,6 +266,82 @@ export class SupplierAccountService {
     };
     this.walletCache = { value, expiresAt: Date.now() + WALLET_CACHE_MS };
     return value;
+  }
+
+  /**
+   * What RechargeGames costs us: wallet balance plus supplier orders per
+   * month for the last year, from our own orders.
+   */
+  async spend() {
+    const months = lastMonths(12);
+    const oldest = months.at(-1)!;
+    // Start of the oldest month in Bangladesh time.
+    const since = new Date(
+      new Date(`${oldest}-01T00:00:00Z`).getTime() - DHAKA_OFFSET_MS,
+    ).toISOString();
+
+    const [ordersResult, rateResult, walletResult] = await Promise.all([
+      this.supabase.client
+        .from('orders')
+        .select(
+          'status, supplier_status, amount, cost_price, quantity, pricing_snapshot, supplier_submitted_at, created_at',
+        )
+        .not('supplier_order_id', 'is', null)
+        .gte('supplier_submitted_at', since)
+        .limit(20000),
+      this.supabase.client
+        .from('suppliers')
+        .select('usdt_rate')
+        .eq('slug', 'rechargegames')
+        .maybeSingle(),
+      this.recharge.isConfigured()
+        ? this.wallet().then(
+            (value) => ({ value, error: null as string | null }),
+            (error: unknown) => ({
+              value: null,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          )
+        : Promise.resolve({
+            value: null,
+            error: 'RECHARGEGAME_API_KEY is not set on the server.',
+          }),
+    ]);
+    if (ordersResult.error) {
+      this.logger.error(`Load supplier spend failed: ${ordersResult.error.message}`);
+      throw new InternalServerErrorException('Unable to load supplier spend');
+    }
+
+    const rateValue = Number(rateResult.data?.usdt_rate);
+    const rate = Number.isFinite(rateValue) && rateValue > 0 ? rateValue : null;
+    const summary = summariseSpend(ordersResult.data ?? [], months);
+    const wallet = walletResult.value;
+    const balance = wallet ? Number(wallet.balance_usdt) : null;
+
+    return {
+      wallet: {
+        configured: this.recharge.isConfigured(),
+        balance_usdt: balance,
+        balance_bdt:
+          balance !== null && rate !== null ? money(balance * rate) : null,
+        low: wallet?.low ?? false,
+        low_limit_usdt: wallet?.low_limit_usdt ?? null,
+        checked_at: wallet?.checked_at ?? null,
+        error: walletResult.error,
+      },
+      usdt_rate: rate,
+      this_month: summary[0],
+      months: summary,
+      topups: (wallet?.history ?? [])
+        .filter((entry: any) => Number(entry.amount_usdt) > 0)
+        .slice(0, 20)
+        .map((entry: any) => ({
+          at: entry.at,
+          kind: entry.kind,
+          amount_usdt: Number(entry.amount_usdt),
+          note: entry.note,
+        })),
+    };
   }
 
   /** Orders as the supplier sees them, newest first. */

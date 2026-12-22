@@ -100,9 +100,52 @@ function findCategory(
   return catalog.categories.find((c) => c.slug.toLowerCase() === wanted);
 }
 
+const BD_REGION = /(^|[^a-z])(bd|bangladesh|bangla)([^a-z]|$)/i;
+const GLOBAL_REGION = /(^|[^a-z])(global|international|world|all)([^a-z]|$)/i;
+
+function groupLabels(group: RechargeGamesGroup | undefined): string {
+  return [group?.slug, group?.region, group?.name]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean)
+    .join(' ');
+}
+
+/**
+ * The shop only sells Bangladesh packages. When the supplier has a BD group
+ * only that one is used; otherwise only groups without a region or marked
+ * global, which work in Bangladesh too. Other countries are left out.
+ */
+export function pickBangladeshGroups(
+  groups: RechargeGamesGroup[],
+): RechargeGamesGroup[] {
+  const bd = groups.filter((g) => BD_REGION.test(groupLabels(g)));
+  if (bd.length > 0) return bd;
+  return groups.filter((g) => {
+    const labels = groupLabels(g);
+    return !labels || GLOBAL_REGION.test(labels);
+  });
+}
+
+/** A storefront game is both switched on and published. */
+export function isGameLive(game: any): boolean {
+  return game?.is_active === true && game?.is_published === true;
+}
+
+function categoryImage(category: RechargeGamesCategory): string | null {
+  for (const key of ['image', 'image_url', 'icon', 'logo', 'thumbnail', 'cover']) {
+    const value = (category as Record<string, unknown>)[key];
+    if (typeof value === 'string' && /^https:\/\//i.test(value.trim())) {
+      return value.trim().slice(0, 2048);
+    }
+  }
+  return null;
+}
+
 @Injectable()
 export class PricingService {
   private readonly logger = new Logger(PricingService.name);
+  /** USDT rate for the sync that is running. */
+  private syncRate: number | null = null;
 
   constructor(
     private readonly supabase: SupabaseService,
@@ -166,6 +209,8 @@ export class PricingService {
       slug: supplier.slug,
       api_base_url: supplier.api_base_url,
       is_active: supplier.is_active,
+      usdt_rate: numericOrNull(supplier.usdt_rate),
+      usdt_rate_updated_at: supplier.usdt_rate_updated_at ?? null,
       configured: this.recharge.isConfigured(),
       webhook_configured: Boolean(
         (process.env.RECHARGEGAME_WEBHOOK_SECRET ?? '').trim(),
@@ -181,7 +226,87 @@ export class PricingService {
       .maybeSingle();
     if (error) this.fail('Fetch game', error);
     if (!data) throw new NotFoundException('Game not found');
-    return data;
+    return this.withRate(data, await this.usdtRate());
+  }
+
+  /** The one USDT -> BDT rate, stored on the RechargeGames supplier row. */
+  async usdtRate(): Promise<number | null> {
+    const { data, error } = await this.supabase.client
+      .from('suppliers')
+      .select('usdt_rate')
+      .eq('slug', SUPPLIER_SLUG)
+      .maybeSingle();
+    if (error) {
+      this.logger.warn(`Load USDT rate failed: ${error.message}`);
+      return null;
+    }
+    const rate = numericOrNull(data?.usdt_rate);
+    return rate !== null && rate > 0 ? rate : null;
+  }
+
+  /**
+   * Pricing code reads `game.exchange_rate`; the per-game column is no longer
+   * used, so the global rate is put in its place.
+   */
+  private withRate(game: any, rate: number | null): any {
+    return game ? { ...game, exchange_rate: rate } : game;
+  }
+
+  private assertGameLive(game: any): void {
+    if (!isGameLive(game)) {
+      throw new BadRequestException(
+        'Activate this game before setting its prices.',
+      );
+    }
+  }
+
+  async getRate() {
+    const supplier = await this.getSupplierBySlug();
+    return {
+      usdtRate: numericOrNull(supplier.usdt_rate),
+      updatedAt: supplier.usdt_rate_updated_at ?? null,
+    };
+  }
+
+  /** Saves the global rate and recalculates every AUTO package. */
+  async setRate(usdtRate: number, actor?: PricingActor | null) {
+    const rate = Number(usdtRate);
+    if (!Number.isFinite(rate) || rate <= 0 || rate > 1000) {
+      throw new BadRequestException(
+        'USDT rate must be greater than 0 and at most 1000 BDT.',
+      );
+    }
+    const supplier = await this.getSupplierBySlug();
+    const now = new Date().toISOString();
+    const { error } = await this.supabase.client
+      .from('suppliers')
+      .update({ usdt_rate: rate, usdt_rate_updated_at: now, updated_at: now })
+      .eq('id', supplier.id);
+    if (error) this.fail('Save USDT rate', error);
+
+    const { data: games, error: gamesError } = await this.supabase.client
+      .from('games')
+      .select('*')
+      .eq('supplier_id', supplier.id);
+    if (gamesError) this.fail('Load games for rate change', gamesError);
+    let recalculated = 0;
+    for (const game of (games ?? []) as any[]) {
+      recalculated += await this.recalculateAutoPackagesForGame(
+        this.withRate(game, rate),
+        actor,
+      );
+    }
+
+    await this.logHistory({
+      supplierId: supplier.id,
+      action: 'usdt_rate_updated',
+      source: 'admin',
+      actorId: this.actorId(actor),
+      oldValues: { usdtRate: numericOrNull(supplier.usdt_rate) },
+      newValues: { usdtRate: rate },
+      metadata: { autoPackagesRecalculated: recalculated },
+    });
+    return { usdtRate: rate, recalculated };
   }
 
   decoratePackage(pkg: any, game: any) {
@@ -295,9 +420,9 @@ export class PricingService {
       // enabled and published.
       const storefrontOpen =
         game.is_active === true && game.is_published === true;
+      const { exchange_rate: _unusedRate, ...rest } = game;
       return {
-        ...game,
-        exchange_rate: numericOrNull(game.exchange_rate),
+        ...rest,
         profit_margin: numericOrNull(game.profit_margin),
         supplier: game.supplier_id
           ? this.supplierInfo(supplierMap.get(game.supplier_id))
@@ -332,10 +457,10 @@ export class PricingService {
       : null;
     const rechargeSupplier = await this.getSupplierBySlug().catch(() => null);
 
+    const { exchange_rate: _unusedRate, ...gameRow } = game;
     return {
       game: {
-        ...game,
-        exchange_rate: numericOrNull(game.exchange_rate),
+        ...gameRow,
         profit_margin: numericOrNull(game.profit_margin),
         supplier: this.supplierInfo(supplier),
       },
@@ -385,19 +510,10 @@ export class PricingService {
       track('supplier_game_slug', slug || null);
     }
 
-    if (dto.exchangeRate !== undefined) {
-      if (dto.exchangeRate === null) {
-        track('exchange_rate', null);
-      } else {
-        const rate = Number(dto.exchangeRate);
-        if (!Number.isFinite(rate) || rate <= 0 || rate > 1_000_000) {
-          throw new BadRequestException(
-            'Exchange rate must be greater than 0 and at most 1,000,000.',
-          );
-        }
-        track('exchange_rate', rate);
-      }
-    }
+    const changesPricing =
+      dto.profitMargin !== undefined ||
+      (dto.pricingMode !== undefined && dto.pricingMode !== null);
+    if (changesPricing) this.assertGameLive(game);
 
     if (dto.profitMargin !== undefined) {
       if (dto.profitMargin === null) {
@@ -416,11 +532,12 @@ export class PricingService {
     if (dto.pricingMode !== undefined && dto.pricingMode !== null) {
       track('pricing_mode', dto.pricingMode);
     }
-    if (dto.isPublished !== undefined) {
-      track('is_published', dto.isPublished);
-    }
-    if (dto.isActive !== undefined) {
-      track('is_active', dto.isActive);
+    // Active and published always move together: a game is either on sale
+    // or it is not.
+    const visible = dto.isActive ?? dto.isPublished;
+    if (visible !== undefined) {
+      track('is_active', visible);
+      track('is_published', visible);
     }
 
     if (Object.keys(updates).length === 0) {
@@ -438,14 +555,13 @@ export class PricingService {
     if (!updatedGame) throw new NotFoundException('Game not found');
 
     const pricingInputsChanged =
-      updates.exchange_rate !== undefined ||
       updates.profit_margin !== undefined ||
       updates.pricing_mode !== undefined;
 
     let recalculated = 0;
     if (pricingInputsChanged) {
       recalculated = await this.recalculateAutoPackagesForGame(
-        updatedGame,
+        this.withRate(updatedGame, game.exchange_rate ?? null),
         actor,
       );
     }
@@ -606,6 +722,8 @@ export class PricingService {
     if (!pkg) throw new NotFoundException('Package not found');
 
     const game = await this.fetchGameRow(pkg.game_id);
+    // Switching a package off is always allowed; anything else needs a live game.
+    if (dto.isActive !== false) this.assertGameLive(game);
     const updates: Record<string, unknown> = {};
     const hasSellingPrice =
       dto.sellingPrice !== undefined && dto.sellingPrice !== null;
@@ -656,9 +774,14 @@ export class PricingService {
           'Auto Calculate requires a supplier product with a supplier price. Use Manual Override instead.',
         );
       }
-      if (rate === null || margin === null) {
+      if (rate === null) {
         throw new BadRequestException(
-          'Set the game exchange rate and profit margin before using Auto Calculate.',
+          'Set the USDT rate in Settings before using Auto Calculate.',
+        );
+      }
+      if (margin === null) {
+        throw new BadRequestException(
+          'Set the game profit margin before using Auto Calculate.',
         );
       }
       if (supplierPrice < 0) {
@@ -796,7 +919,7 @@ export class PricingService {
     const seenInCategory = new Set<string>();
     const groups: RechargeGamesGroup[] =
       Array.isArray(category.groups) && category.groups.length > 0
-        ? category.groups
+        ? pickBangladeshGroups(category.groups)
         : [{ slug: null as any, products: category.products ?? [] }];
 
     for (const group of groups) {
@@ -855,7 +978,17 @@ export class PricingService {
     let localGame = game;
 
     const products = this.normalizeProducts(category, summary.errors);
-    if (localGame && products.length === 0) {
+    const supplierListedProducts = [
+      ...(category.products ?? []),
+      ...(category.groups ?? []).flatMap((g) =>
+        Array.isArray(g?.products) ? g.products : [],
+      ),
+    ].length;
+    if (!localGame && products.length === 0) {
+      // Nothing sold in Bangladesh: do not import the game at all.
+      return;
+    }
+    if (localGame && products.length === 0 && supplierListedProducts === 0) {
       // More likely a supplier glitch than every package being withdrawn.
       summary.errors.push(
         `Supplier returned no products for ${localGame.slug}; packages were left unchanged.`,
@@ -881,8 +1014,9 @@ export class PricingService {
           name: (category.name || slug).slice(0, 100),
           slug,
           description: null,
-          image_url: null,
-          is_active: true,
+          image_url: categoryImage(category),
+          // Imported games stay off until an admin activates them.
+          is_active: false,
           is_published: false,
           display_order: 0,
           requires_uid: true,
@@ -961,7 +1095,18 @@ export class PricingService {
       };
     }
 
-    const rate = numericOrNull(localGame.exchange_rate);
+    if (!localGame.image_url) {
+      const image = categoryImage(category);
+      if (image) {
+        await this.supabase.client
+          .from('games')
+          .update({ image_url: image })
+          .eq('id', localGame.id)
+          .is('image_url', null);
+      }
+    }
+
+    const rate = this.syncRate;
     const margin = numericOrNull(localGame.profit_margin);
     const defaultMode: PricingMode =
       localGame.pricing_mode === 'MANUAL' ? 'MANUAL' : 'AUTO';
@@ -1310,6 +1455,7 @@ export class PricingService {
       );
     }
     const supplier = await this.getSupplierBySlug();
+    this.syncRate = numericOrNull(supplier.usdt_rate);
     const summary: SyncSummary = {
       supplier: supplier.slug,
       gamesProcessed: 0,
@@ -1489,126 +1635,7 @@ export class PricingService {
     return summary;
   }
 
-  async getSupplierOverview() {
-    const supplier = await this.getSupplierBySlug();
-    const [gamesRes, packagesRes] = await Promise.all([
-      this.supabase.client
-        .from('games')
-        .select('*')
-        .order('display_order', { ascending: true })
-        .order('name', { ascending: true }),
-      this.supabase.client
-        .from('packages')
-        .select(
-          'id, game_id, supplier_id, supplier_available, supplier_product_key, pricing_mode, is_active, is_published, selling_price, display_order',
-        ),
-    ]);
-    if (gamesRes.error) this.fail('Load supplier overview games', gamesRes.error);
-    if (packagesRes.error) this.fail('Load supplier overview packages', packagesRes.error);
-
-    const stats = new Map<string, Record<string, number>>();
-    for (const pkg of (packagesRes.data ?? []) as any[]) {
-      if (pkg.supplier_id !== supplier.id) continue;
-      const cur = stats.get(pkg.game_id) ?? {
-        total: 0,
-        discovered: 0,
-        active: 0,
-        unavailable: 0,
-      };
-      cur.total += 1;
-      if (!pkg.is_active) cur.discovered += 1;
-      if (pkg.is_active) cur.active += 1;
-      if (pkg.supplier_available === false) cur.unavailable += 1;
-      stats.set(pkg.game_id, cur);
-    }
-
-    return {
-      supplier: {
-        ...this.supplierInfo(supplier),
-        api_base_url: supplier.api_base_url || this.recharge.apiBaseUrl(),
-      },
-      games: ((gamesRes.data ?? []) as any[]).map((game) => ({
-        ...game,
-        exchange_rate: numericOrNull(game.exchange_rate),
-        profit_margin: numericOrNull(game.profit_margin),
-        linked: game.supplier_id === supplier.id,
-        stats: stats.get(game.id) ?? {
-          total: 0,
-          discovered: 0,
-          active: 0,
-          unavailable: 0,
-        },
-      })),
-    };
-  }
-
-  async previewSupplierCatalog(gameSlug?: string) {
-    this.recharge.assertConfigured();
-    if (
-      gameSlug &&
-      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(gameSlug.trim().toLowerCase())
-    ) {
-      throw new BadRequestException('Invalid supplier game slug');
-    }
-    try {
-      const catalog: RechargeGamesCatalog = gameSlug
-        ? await this.recharge.fetchGame(gameSlug.trim().toLowerCase(), true)
-        : await this.recharge.fetchIndex(true);
-      return {
-        gameSlug: gameSlug ? gameSlug.trim().toLowerCase() : null,
-        currency: catalog.currency,
-        categories: catalog.categories.map((cat) => {
-          const groups = (cat.groups ?? []).map((group) => ({
-            slug: group.slug ?? null,
-            name: group.name ?? group.slug ?? null,
-            products: (Array.isArray(group.products) ? group.products : [])
-              .map((product) => ({
-                name: typeof product.name === 'string' ? product.name : '',
-                productKey: String(
-                  product.product_key ?? product.key ?? product.id ?? '',
-                ),
-                price:
-                  Number.isFinite(Number(product.price))
-                    ? Number(product.price)
-                    : null,
-                region:
-                  typeof group.slug === 'string'
-                    ? group.slug
-                    : typeof group.region === 'string'
-                      ? group.region
-                      : null,
-                delivery:
-                  typeof product.delivery === 'string'
-                    ? product.delivery
-                    : null,
-                outOfStock: Boolean(product.out_of_stock ?? product.outOfStock),
-              }))
-              .filter((product) => product.name && product.productKey),
-          }));
-          return {
-            slug: cat.slug,
-            name: cat.name ?? cat.slug,
-            kind: cat.kind ?? null,
-            inputs: Array.isArray(cat.inputs) ? cat.inputs : [],
-            groups,
-            productCount:
-              typeof cat.productCount === 'number'
-                ? cat.productCount
-                : groups.reduce((sum, group) => sum + group.products.length, 0),
-          };
-        }),
-      };
-    } catch (error) {
-      if (error instanceof RechargeGamesApiError) {
-        throw new BadRequestException(
-          `RechargeGames catalog request failed: ${error.message}`,
-        );
-      }
-      throw error;
-    }
-  }
-
-  /** Safe connection check for the admin Supplier Catalog page. */
+  /** Safe connection check for the supplier. */
   async checkSupplierHealth() {
     const supplier = await this.getSupplierBySlug();
     const base = {

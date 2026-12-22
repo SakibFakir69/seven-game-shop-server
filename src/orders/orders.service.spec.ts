@@ -325,6 +325,24 @@ describe('OrderService manual changes during a supplier order', () => {
     expect(order.status).toBe('delivered');
   });
 
+  it.each([null, 'failed', 'partially_failed', 'partially_delivered'])(
+    'never marks a supplier order delivered when the supplier status is %s',
+    async (supplier_status) => {
+      const { order, service } = build({ supplier_product_key: 'ff-100', supplier_id: 'sup', supplier_status });
+
+      await expect(
+        service.markDelivered('order-1', 'admin-1', { supplierChecked: true }),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(order.status).toBe('confirmed');
+    },
+  );
+
+  it('marks a supplier order delivered once the supplier delivered it', async () => {
+    const { order, service } = build({ supplier_product_key: 'ff-100', supplier_id: 'sup', supplier_status: 'delivered' });
+    await service.markDelivered('order-1', 'admin-1');
+    expect(order.status).toBe('delivered');
+  });
+
   it('can correct a failed order that the supplier delivered', async () => {
     const { order, service } = build({ status: 'failed', refund_status: 'pending', supplier_status: 'delivered' });
 

@@ -825,6 +825,15 @@ export class OrderService {
           `Auto supplier submit failed for order ${data.order_number}: ${message}`,
         );
         supplierResult = { submitted: false, error: message };
+        // Keep the reason on the order so the admin sees why nothing happened.
+        const { data: withReason } = await this.supabase.client
+          .from('orders')
+          .update({ supplier_failure_reason: message.slice(0, 1000) })
+          .eq('id', id)
+          .is('supplier_order_id', null)
+          .select()
+          .maybeSingle();
+        if (withReason) latest = withReason;
       }
     }
 
@@ -899,6 +908,20 @@ export class OrderService {
       existing.refund_status !== 'refunded';
     if (existing.status !== 'confirmed' && !correctsFailure) {
       throw new ConflictException('Payment must be confirmed first');
+    }
+    // A supplier top-up is only delivered when the supplier says so. If it
+    // failed, was never accepted or is still running, nothing reached the
+    // player: retry it, or mark the order failed and refund it.
+    if (existing.supplier_product_key && existing.supplier_status !== 'delivered') {
+      throw new ConflictException(
+        existing.supplier_status === 'failed' ||
+          existing.supplier_status === 'partially_failed' ||
+          existing.supplier_status === 'partially_delivered'
+          ? 'The supplier could not deliver this order. Retry the supplier top-up, or mark it failed and refund the customer.'
+          : existing.supplier_status
+            ? `The supplier has not delivered this order yet (status '${existing.supplier_status}'). Sync it with the supplier first.`
+            : 'This order has not been sent to the supplier. Send it to the supplier, or mark it failed and refund the customer.',
+      );
     }
     assertSupplierSettled(existing, check, ['delivered']);
 

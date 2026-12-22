@@ -42,6 +42,12 @@ export class SupplierAccountController {
     return this.account.wallet();
   }
 
+  /** RechargeGames balance and monthly supplier cost. */
+  @Get('spend')
+  spend() {
+    return this.account.spend();
+  }
+
   @Get('orders')
   orders(@Query() query: SupplierOrdersQueryDto) {
     return this.account.listOrders(query);
