@@ -57,3 +57,12 @@ describe('gift card codes kept and sent by hand', () => {
     expect(data.orders[0]).toMatchObject({ status: 'delivered', supplier_delivery_note: 'GIFT-123' });
   });
 });
+
+describe('player name on customer orders', () => {
+  it('shows the checked in-game name for top-ups only', async () => {
+    const { customerDelivery } = await import('./order-delivery.js');
+    const notes = JSON.stringify({ delivery: 'player', verifiedUsername: ' NoobMaster ' });
+    expect(customerDelivery({ status: 'pending', player_id: '123', notes }, null).player_name).toBe('NoobMaster');
+    expect(customerDelivery({ status: 'pending', player_id: null, notes: JSON.stringify({ delivery: 'code' }) }, null).player_name).toBeNull();
+  });
+});

@@ -301,7 +301,7 @@ export class PackagesService {
     let packagesQuery = this.supabase.client
       .from('packages')
       .select(
-        'id, game_id, name, description, price, selling_price, currency, region, package_identifier, supplier_product_key, supplier_available, pricing_mode, is_active, is_published, display_order, created_at, updated_at',
+        'id, game_id, name, description, price, supplier_price, selling_price, currency, region, package_identifier, supplier_product_key, supplier_available, pricing_mode, is_active, is_published, display_order, created_at, updated_at',
       )
       .in('game_id', gameIds)
       .order('display_order', { ascending: true })

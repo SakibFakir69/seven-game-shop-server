@@ -46,18 +46,23 @@ export function customerDelivery(
   note: unknown,
 ) {
   const delivery = deliveryOf(order);
-  let accountEmail: string | null = null;
-  if (delivery === 'account') {
-    try {
-      const notes = typeof order.notes === 'string' ? JSON.parse(order.notes) : order.notes;
-      accountEmail = typeof notes?.accountEmail === 'string' ? notes.accountEmail : null;
-    } catch {
-      accountEmail = null;
-    }
+  let notes: any = null;
+  try {
+    notes = typeof order.notes === 'string' ? JSON.parse(order.notes) : order.notes;
+  } catch {
+    notes = null;
   }
+  const accountEmail =
+    delivery === 'account' && typeof notes?.accountEmail === 'string' ? notes.accountEmail : null;
+  // The in-game name found when the player ID was checked at checkout.
+  const playerName =
+    delivery === 'player' && typeof notes?.verifiedUsername === 'string' && notes.verifiedUsername.trim()
+      ? notes.verifiedUsername.trim()
+      : null;
   return {
     delivery,
     account_email: accountEmail,
+    player_name: playerName,
     delivery_codes: deliveryCodes(order, note),
   };
 }
