@@ -277,8 +277,10 @@ export class OrderService {
       gameName: game.name,
       packageName: data.name,
       price: Number(data.selling_price),
-      // Supplier cost comes from the package.
-      costPrice: data.price === null ? null : Number(data.price),
+      // Supplier cost comes from the package. 0 means "not worked out yet"
+      // (no USDT rate when it was imported), so it is stored as unknown
+      // rather than as free, which would count the whole sale as profit.
+      costPrice: Number(data.price) > 0 ? Number(data.price) : null,
       supplierId: data.supplier_id ?? null,
       supplierProductId: data.supplier_product_id ?? null,
       supplierProductKey: data.supplier_product_key ?? null,
