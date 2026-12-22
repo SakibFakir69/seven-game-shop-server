@@ -156,3 +156,37 @@ describe('ChatService', () => {
     await expect(service.sendAsAdmin('nope', 'admin-1', { body: 'x' })).rejects.toMatchObject({ status: 404 });
   });
 });
+
+describe('ChatService when the database is not set up', () => {
+  it('answers 503 and names the migration in the log when the chat table is missing', async () => {
+    const client = {
+      from: () => {
+        const chain: any = {
+          select: () => chain,
+          eq: () => chain,
+          gte: () => chain,
+          is: () => chain,
+          order: () => chain,
+          limit: () => chain,
+          then: (resolve: any) =>
+            resolve({
+              data: null,
+              count: null,
+              error: { code: 'PGRST205', message: "Could not find the table 'public.chat_messages' in the schema cache" },
+            }),
+        };
+        return chain;
+      },
+    };
+    const service = new ChatService({ client } as any);
+    const logged = vi.spyOn((service as any).logger, 'error').mockImplementation(() => undefined);
+
+    await expect(service.customerMessages('u1')).rejects.toMatchObject({ status: 503 });
+    expect(String(logged.mock.calls[0][0])).toContain('20261221020000_messenger_chat.sql');
+  });
+
+  it('keeps the generic 500 for other database errors', async () => {
+    const { service } = build([], { failOn: (table) => table === 'chat_messages' });
+    await expect(service.customerMessages('u1')).rejects.toMatchObject({ status: 500 });
+  });
+});

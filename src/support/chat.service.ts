@@ -4,6 +4,7 @@ import {
   HttpStatus,
   Injectable,
   InternalServerErrorException,
+  ServiceUnavailableException,
   Logger,
   NotFoundException,
   Optional,
@@ -51,8 +52,21 @@ export class ChatService {
     @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
-  private fail(action: string, error: { message: string }): never {
-    this.logger.error(`${action} failed: ${error.message}`);
+  private fail(action: string, error: { message: string; code?: string }): never {
+    const message = String(error?.message ?? '');
+    // The chat table, view or photo bucket is missing: the database has not
+    // been migrated. Say so plainly in the server log.
+    const notSetUp =
+      ['42P01', 'PGRST205', 'PGRST200', '42703'].includes(String(error?.code ?? '')) ||
+      /does not exist|schema cache|bucket not found/i.test(message);
+    if (notSetUp) {
+      this.logger.error(
+        `${action} failed: ${message}. The chat is not set up in the database: run ` +
+          'supabase/migrations/20261221020000_messenger_chat.sql in the Supabase SQL editor.',
+      );
+      throw new ServiceUnavailableException('Chat is being set up. Please try again later.');
+    }
+    this.logger.error(`${action} failed: ${message}`);
     throw new InternalServerErrorException('Chat is not available right now');
   }
 
