@@ -8,7 +8,7 @@ import { ProfitQueryDto } from './dto/profit-query.dto.js';
 
 @Controller('admin/reports')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class ReportsController {
   constructor(private readonly reports: ReportsService) {}
 

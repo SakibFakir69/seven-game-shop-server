@@ -39,7 +39,7 @@ const imageUploadOptions = {
 
 @Controller('admin/games')
 @UseGuards(AuthGuard('supabase'), RolesGuard)
-@Roles('admin')
+@Roles('admin', 'super_admin')
 export class GamesController {
   constructor(private readonly gamesService: GamesService) {}
 
