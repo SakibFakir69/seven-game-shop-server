@@ -111,18 +111,15 @@ function groupLabels(group: RechargeGamesGroup | undefined): string {
 }
 
 /**
- * The shop only sells Bangladesh packages. When the supplier has a BD group
- * only that one is used; otherwise only groups without a region or marked
- * global, which work in Bangladesh too. Other countries are left out.
+ * The shop sells Bangladesh-server packages plus global top-ups. Groups for
+ * other countries (Indonesia, Singapore, ...) are left out.
  */
 export function pickBangladeshGroups(
   groups: RechargeGamesGroup[],
 ): RechargeGamesGroup[] {
-  const bd = groups.filter((g) => BD_REGION.test(groupLabels(g)));
-  if (bd.length > 0) return bd;
   return groups.filter((g) => {
     const labels = groupLabels(g);
-    return !labels || GLOBAL_REGION.test(labels);
+    return !labels || BD_REGION.test(labels) || GLOBAL_REGION.test(labels);
   });
 }
 
