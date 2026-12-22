@@ -956,8 +956,13 @@ export class SupplierOrdersService {
    */
   async retryFailedOrder(orderId: string, actorId: string) {
     const order = await this.loadOrder(orderId);
-    if (order.status !== 'failed') {
-      throw new ConflictException('Only failed orders can be retried.');
+    // A paid order whose supplier top-up failed can be retried whether the
+    // shop already marked it failed or it is still confirmed.
+    const retryable =
+      order.status === 'failed' ||
+      (order.status === 'confirmed' && order.supplier_status === 'failed');
+    if (!retryable) {
+      throw new ConflictException('Only orders the supplier failed can be retried.');
     }
     if (order.refund_status === 'refunded') {
       throw new ConflictException('This order has already been refunded.');
@@ -1014,7 +1019,7 @@ export class SupplierOrdersService {
         updated_at: new Date().toISOString(),
       })
       .eq('id', order.id)
-      .eq('status', 'failed')
+      .eq('status', order.status)
       .eq('supplier_attempt', attempt)
       .in('refund_status', ['none', 'pending'])
       .select('*')
@@ -1027,7 +1032,7 @@ export class SupplierOrdersService {
       action: 'supplier_order_retried',
       actorId,
       actorRole: 'admin',
-      fromStatus: 'failed',
+      fromStatus: order.status,
       toStatus: 'confirmed',
       metadata: {
         attempt: nextAttempt,
