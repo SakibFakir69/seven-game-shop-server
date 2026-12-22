@@ -1489,6 +1489,125 @@ export class PricingService {
   }
 
   /**
+   * The supplier's games (top-ups first), with the shop game each one is
+   * linked to, for the admin's supplier game picker.
+   */
+  async supplierGames() {
+    if (!this.recharge.isConfigured()) {
+      throw new BadRequestException(
+        'RechargeGames API key is not configured on the server. Add RECHARGEGAME_API_KEY to the server environment.',
+      );
+    }
+    const [index, localRes] = await Promise.all([
+      this.recharge.fetchIndex(),
+      this.supabase.client.from('games').select('id, name, slug, supplier_game_slug'),
+    ]);
+    if (localRes.error) this.fail('List games', localRes.error);
+
+    const linked = new Map<string, { id: string; name: string }>();
+    for (const g of (localRes.data ?? []) as any[]) {
+      const key = String(g.supplier_game_slug || '').toLowerCase();
+      if (key) linked.set(key, { id: g.id, name: g.name });
+    }
+
+    const data = index.categories
+      .map((c) => {
+        const raw = (c as any).regions;
+        const regions = Array.isArray(raw)
+          ? raw
+              .map((r: any) => (typeof r === 'string' ? r : (r?.name ?? r?.slug ?? '')))
+              .filter((r: string) => typeof r === 'string' && r.trim())
+          : [];
+        return {
+          slug: c.slug,
+          name: c.name || c.slug,
+          kind: c.kind ?? 'topup',
+          products: c.productCount ?? null,
+          regions,
+          linkedTo: linked.get(c.slug.toLowerCase()) ?? null,
+        };
+      })
+      .sort(
+        (a, b) =>
+          Number(a.kind !== 'topup') - Number(b.kind !== 'topup') || a.name.localeCompare(b.name),
+      );
+    return { data };
+  }
+
+  /**
+   * Links a shop game to a supplier game (or unlinks it with null), then
+   * imports that game's packages. One supplier game can feed only one shop
+   * game, so orders never go to the wrong game.
+   */
+  async linkSupplierGame(gameId: string, slugInput: string | null, actor?: PricingActor | null) {
+    const game = await this.fetchGameRow(gameId);
+    const slug = slugInput ? slugInput.trim().toLowerCase() : null;
+
+    let supplierId: string | null = null;
+    let requiresServerId: boolean | null = null;
+    if (slug) {
+      if (!this.recharge.isConfigured()) {
+        throw new BadRequestException('RechargeGames API key is not configured on the server.');
+      }
+      const { data: taken, error: takenError } = await this.supabase.client
+        .from('games')
+        .select('id, name')
+        .eq('supplier_game_slug', slug)
+        .neq('id', gameId)
+        .maybeSingle();
+      if (takenError) this.fail('Check supplier game link', takenError);
+      if (taken) {
+        throw new BadRequestException(
+          `"${slug}" is already linked to ${taken.name}. Unlink it there first.`,
+        );
+      }
+      const catalog = await this.recharge.fetchGame(slug, true);
+      const category = findCategory(catalog, slug);
+      if (!category) {
+        throw new BadRequestException(`RechargeGames has no game "${slug}".`);
+      }
+      const inputs = Array.isArray(category.inputs) ? category.inputs : [];
+      requiresServerId = inputs.some((i: any) => i?.name === 'server_id');
+      supplierId = (await this.getSupplierBySlug()).id;
+    }
+
+    const updates: Record<string, unknown> = {
+      supplier_id: supplierId,
+      supplier_game_slug: slug,
+      updated_at: new Date().toISOString(),
+    };
+    if (requiresServerId !== null) {
+      updates.requires_uid = true;
+      updates.requires_server_id = requiresServerId;
+    }
+    const { error } = await this.supabase.client.from('games').update(updates).eq('id', gameId);
+    if (error) this.fail('Link supplier game', error);
+
+    await this.logHistory({
+      gameId,
+      supplierId,
+      action: slug ? 'supplier_game_linked' : 'supplier_game_unlinked',
+      source: 'admin',
+      actorId: this.actorId(actor),
+      oldValues: { supplierGameSlug: game.supplier_game_slug ?? null },
+      newValues: { supplierGameSlug: slug, requiresServerId },
+      metadata: { gameName: game.name },
+    });
+
+    // Import the linked game's packages now.
+    let sync: SyncSummary | null = null;
+    let syncError: string | null = null;
+    if (slug) {
+      try {
+        sync = await this.syncSupplier({ gameId }, actor);
+      } catch (err) {
+        syncError = err instanceof Error ? err.message : 'Sync failed.';
+      }
+    }
+    return { game: (await this.getGamePricing(gameId)).game, sync, syncError };
+  }
+
+  /**
    * Every region of one game, from the supplier catalog and from the
    * packages already in the shop, with its on/off switch. Bangladesh,
    * global and unlabelled regions are on by default; other countries are

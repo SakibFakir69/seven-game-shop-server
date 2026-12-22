@@ -22,11 +22,17 @@ function setup(extraRegions: string[] = []) {
     packages: [],
     pricing_history: [],
   };
-  const catalog = { currency: 'USDT', categories: [{ slug: 'mobile-legends', groups: MLBB_GROUPS }] };
+  const catalog = {
+    currency: 'USDT',
+    categories: [
+      { slug: 'mobile-legends', name: 'Mobile Legends', kind: 'topup', productCount: 2, inputs: [{ name: 'player_id' }, { name: 'server_id' }], groups: MLBB_GROUPS },
+    ],
+  };
   const recharge = {
     isConfigured: () => true,
     fetchGame: async () => catalog,
     fetchCatalog: async () => catalog,
+    fetchIndex: async () => catalog,
   } as unknown as RechargeGamesClient;
   return { db, service: new PricingService(createFakeSupabase(db), recharge) };
 }
@@ -82,5 +88,33 @@ describe('extra regions per game', () => {
     expect(isSellablePackage(pkg, { extra: [], disabled: ['bangladesh'] })).toBe(false);
     await service.setRegionEnabled('g1', 'bangladesh', true);
     expect(db.games[0].disabled_regions).toEqual([]);
+  });
+
+  it('lists supplier games with the shop game each is linked to', async () => {
+    const { service } = setup();
+    const result = await service.supplierGames();
+    expect(result.data).toEqual([
+      expect.objectContaining({ slug: 'mobile-legends', name: 'Mobile Legends', linkedTo: { id: 'g1', name: 'MLBB' } }),
+    ]);
+  });
+
+  it('links a game to a supplier game, requires the zone id, and imports', async () => {
+    const { db, service } = setup(['indonesia']);
+    db.games.push({ id: 'g2', name: 'ML Copy', slug: 'ml-copy', is_active: true, is_published: true });
+    await expect(service.linkSupplierGame('g2', 'mobile-legends')).rejects.toThrow(/already linked to MLBB/);
+
+    db.games[0].supplier_game_slug = null;
+    db.games[0].supplier_id = null;
+    const result = await service.linkSupplierGame('g1', 'Mobile-Legends');
+    expect(db.games[0]).toMatchObject({ supplier_game_slug: 'mobile-legends', supplier_id: 'sup', requires_server_id: true });
+    expect(result.syncError).toBeNull();
+    expect(db.packages).toHaveLength(1);
+  });
+
+  it('unlinks a game without syncing', async () => {
+    const { db, service } = setup();
+    const result = await service.linkSupplierGame('g1', null);
+    expect(db.games[0]).toMatchObject({ supplier_game_slug: null, supplier_id: null });
+    expect(result.sync).toBeNull();
   });
 });

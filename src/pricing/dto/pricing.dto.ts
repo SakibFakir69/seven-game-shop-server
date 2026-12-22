@@ -162,3 +162,14 @@ export class SetRegionDto {
   @IsBoolean()
   enabled!: boolean;
 }
+
+/** Links a shop game to a supplier game, or unlinks it with null. */
+export class LinkSupplierGameDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  @Matches(/^[a-z0-9][a-z0-9-]*$/i, {
+    message: 'Supplier game must be a slug like mobile-legends',
+  })
+  slug!: string | null;
+}
