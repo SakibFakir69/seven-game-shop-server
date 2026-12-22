@@ -11,7 +11,7 @@ import { isSellablePackage, loadRegionRules } from '../pricing/package-region.js
 import { PricingService } from '../pricing/pricing.service.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { uploadPublicImage } from '../supabase/storage.util.js';
-import { PUBLIC_PACKAGE_FIELDS } from '../packages/packages.service.js';
+import { publicSellablePackages, SELLABLE_PACKAGE_FIELDS } from '../packages/packages.service.js';
 import {
   emptyCounts,
   loadPackageCounts,
@@ -33,9 +33,18 @@ export class GamesService {
     @Optional() private readonly pricing?: PricingService,
   ) {}
 
+  private async wasActive(id: string): Promise<boolean> {
+    const { data } = await this.supabase.client
+      .from('games')
+      .select('is_active, is_published')
+      .eq('id', id)
+      .maybeSingle();
+    return Boolean(data?.is_active) && data?.is_published !== false;
+  }
+
   /** Turning a game on brings in its supplier packages (switched off, unpriced). */
-  private async withActivationSync(game: any) {
-    if (!this.pricing || !game?.is_active || !game.supplier_game_slug) return game;
+  private async withActivationSync(game: any, wasOn: boolean) {
+    if (wasOn || !this.pricing || !game?.is_active || !game.supplier_game_slug) return game;
     const { sync, syncError } = await this.pricing.syncOnActivate(game.id);
     if (syncError) this.logger.warn(`Sync on activate failed for ${game.slug}: ${syncError}`);
     return { ...game, packages_imported: sync?.packagesCreated ?? 0, sync_error: syncError };
@@ -164,7 +173,7 @@ export class GamesService {
     const [{ data: packages, error: packageError }, extraByGame] = await Promise.all([
       this.supabase.client
       .from('packages')
-      .select(PUBLIC_PACKAGE_FIELDS)
+      .select(SELLABLE_PACKAGE_FIELDS)
       .eq('game_id', game.id)
       .eq('is_active', true)
       .eq('is_published', true)
@@ -179,7 +188,7 @@ export class GamesService {
 
     // Bangladesh-server and global packages, plus regions allowed for this game.
     const extra = extraByGame.get(game.id) ?? [];
-    const sellable = ((packages ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra));
+    const sellable = publicSellablePackages((packages ?? []) as any[], (pkg) => isSellablePackage(pkg, extra));
     // A game with nothing to buy is not shown, same as in the game list.
     if (sellable.length === 0) throw new NotFoundException('Game not found');
     return { ...game, packages: sellable };
@@ -187,6 +196,8 @@ export class GamesService {
 
   async update(id: string, dto: UpdateGameDto) {
     const updateData: Record<string, unknown> = {};
+    // Packages come in only when the game goes from off to on.
+    const wasOn = dto.isActive === true ? await this.wasActive(id) : true;
 
     if (dto.name !== undefined) updateData.name = dto.name;
     if (dto.slug !== undefined) updateData.slug = dto.slug;
@@ -222,10 +233,11 @@ export class GamesService {
       this.fail('Update game', error);
     }
     if (!data) throw new NotFoundException('Game not found');
-    return dto.isActive === true ? this.withActivationSync(data) : data;
+    return dto.isActive === true ? this.withActivationSync(data, wasOn) : data;
   }
 
   async setActive(id: string, isActive: boolean) {
+    const wasOn = isActive ? await this.wasActive(id) : true;
     const { data, error } = await this.supabase.client
       .from('games')
       .update({
@@ -240,7 +252,7 @@ export class GamesService {
 
     if (error) this.fail('Update game status', error);
     if (!data) throw new NotFoundException('Game not found');
-    return isActive ? this.withActivationSync(data) : data;
+    return isActive ? this.withActivationSync(data, wasOn) : data;
   }
 
   async reorder(items: GameOrderItemDto[]) {

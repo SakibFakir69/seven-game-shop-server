@@ -685,7 +685,9 @@ export class SupplierOrdersService {
         supplier_updated_at: now,
         updated_at: now,
       };
-      if (deliveryNote) update.supplier_delivery_note = deliveryNote;
+      // An order sent in parts reports each part's codes separately: keep all.
+      const merged = mergeDeliveryNotes(order.supplier_delivery_note, deliveryNote);
+      if (merged) update.supplier_delivery_note = merged;
       // The account login is no longer needed once delivered.
       if (order.account_login_enc) update.account_login_enc = null;
 
@@ -856,7 +858,10 @@ export class SupplierOrdersService {
       update.supplier_failure_reason = String(data.failure_reason).slice(0, 1000);
     }
     if (status === 'partially_delivered' && data?.delivery_note) {
-      update.supplier_delivery_note = String(data.delivery_note);
+      update.supplier_delivery_note = mergeDeliveryNotes(
+        order.supplier_delivery_note,
+        String(data.delivery_note),
+      );
     }
     const { data: updated, error } = await this.supabase.client
       .from('orders')
@@ -1165,7 +1170,9 @@ export class SupplierOrdersService {
     const allFailed = !anyPending && statuses.every((s) => s === 'failed');
 
     if (allDelivered) {
-      return this.applyFinalSupplierState(order, 'delivered', parts[0], {
+      // Every part's codes, not only the first part's.
+      const allNotes = parts.map((p) => p.delivery_note).filter(Boolean).join('\n');
+      return this.applyFinalSupplierState(order, 'delivered', { ...parts[0], delivery_note: allNotes || parts[0]?.delivery_note }, {
         actorId,
         actorRole,
         source: 'status_sync',
@@ -1230,4 +1237,19 @@ export class SupplierOrdersService {
     }
     return updated ?? order;
   }
+}
+
+/** Joins delivery notes line by line, without repeating a line. */
+export function mergeDeliveryNotes(
+  existing: string | null | undefined,
+  incoming: string | null | undefined,
+): string | null {
+  const lines: string[] = [];
+  for (const note of [existing, incoming]) {
+    for (const line of String(note ?? '').split(/\r?\n/)) {
+      const value = line.trim();
+      if (value && !lines.includes(value)) lines.push(value);
+    }
+  }
+  return lines.length > 0 ? lines.join('\n') : null;
 }

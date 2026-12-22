@@ -28,6 +28,17 @@ export interface PackageListFilters {
 export const PUBLIC_PACKAGE_FIELDS =
   'id, game_id, name, description, selling_price, currency, region, package_identifier, is_active, display_order, created_at, updated_at';
 
+/**
+ * Read for the region check, which looks at the supplier key the same way the
+ * game list does; dropped again before packages reach the customer.
+ */
+export const SELLABLE_PACKAGE_FIELDS = `${PUBLIC_PACKAGE_FIELDS}, supplier_product_key`;
+
+/** Keeps sellable packages and removes the internal supplier key. */
+export function publicSellablePackages(rows: any[], isSellable: (pkg: any) => boolean): any[] {
+  return rows.filter(isSellable).map(({ supplier_product_key: _key, ...pkg }) => pkg);
+}
+
 @Injectable()
 export class PackagesService {
   private readonly logger = new Logger(PackagesService.name);
@@ -246,7 +257,7 @@ export class PackagesService {
         .maybeSingle(),
       this.supabase.client
         .from('packages')
-        .select(PUBLIC_PACKAGE_FIELDS)
+        .select(SELLABLE_PACKAGE_FIELDS)
         .eq('game_id', gameId)
         .eq('is_active', true)
         .eq('is_published', true)
@@ -264,7 +275,7 @@ export class PackagesService {
     }
     if (packagesResult.error) this.fail('List packages', packagesResult.error);
     const extra = extraByGame.get(gameId) ?? [];
-    return ((packagesResult.data ?? []) as any[]).filter((pkg) => isSellablePackage(pkg, extra));
+    return publicSellablePackages((packagesResult.data ?? []) as any[], (pkg) => isSellablePackage(pkg, extra));
   }
 
   /**

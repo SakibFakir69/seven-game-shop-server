@@ -19,7 +19,11 @@ export function orderNotification(
   const texts: Record<OrderEvent, [string, string]> = {
     confirmed: [
       'Payment confirmed',
-      `${name}: your payment is confirmed and your top-up is being processed.`,
+      kind === 'code'
+        ? `${name}: your payment is confirmed. Your code will be ready soon.`
+        : kind === 'account'
+          ? `${name}: your payment is confirmed and your subscription is being activated.`
+          : `${name}: your payment is confirmed and your top-up is being processed.`,
     ],
     rejected: [
       'Payment rejected',

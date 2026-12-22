@@ -119,4 +119,35 @@ describe('subscription orders', () => {
       service.createPending({ packageId: 'p1', accountEmail: 'jane@example.com', accountPassword: 'pw' } as any, 'u1'),
     ).rejects.toThrow(/not available/);
   });
+
+  it('never asks a subscription for a player ID, even if the game is marked for one', async () => {
+    const data = withGame(db());
+    Object.assign(data.games[0], { requires_uid: true, requires_server_id: true });
+    const service = new OrderService(createFakeSupabase(data) as any);
+    await service.createPending(
+      { packageId: 'p1', accountEmail: 'jane@example.com', accountPassword: 'pw' } as any,
+      'u1',
+    );
+    expect(JSON.parse(data.orders[0].notes as string)).toMatchObject({ delivery: 'account' });
+  });
+});
+
+describe('unpaid orders', () => {
+  it('closes orders unpaid after a day and erases their login', async () => {
+    const data = db();
+    const old = new Date(Date.now() - 25 * 3600_000).toISOString();
+    const fresh = new Date(Date.now() - 3600_000).toISOString();
+    data.orders.push(
+      { id: 'old', status: 'pending', user_id: 'u1', created_at: old, notes: null, account_login_enc: 'v1.x.y.z' },
+      { id: 'new', status: 'pending', user_id: 'u1', created_at: fresh, notes: null, account_login_enc: 'v1.x.y.z' },
+      { id: 'paid', status: 'submitted', user_id: 'u1', created_at: old, notes: null },
+    );
+    const service = new OrderService(createFakeSupabase(data) as any);
+
+    expect(await service.expireUnpaid()).toEqual({ expired: 1 });
+    expect(data.orders.find((o) => o.id === 'old')).toMatchObject({ status: 'rejected', account_login_enc: null });
+    expect(JSON.parse(data.orders.find((o) => o.id === 'old')!.notes as string)).toMatchObject({ rejectionReason: 'Not paid in time' });
+    expect(data.orders.find((o) => o.id === 'new')?.status).toBe('pending');
+    expect(data.orders.find((o) => o.id === 'paid')?.status).toBe('submitted');
+  });
 });

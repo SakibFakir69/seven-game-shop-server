@@ -134,7 +134,7 @@ describe('extra regions per game', () => {
     await service.syncSupplier({ gameId: 'g1' });
     db.packages[0].selling_price = 250;
     db.packages[0].pricing_mode = 'AUTO';
-    await service.updateGameSettings('g1', { profitMargin: 50 } as any);
+    await expect(service.updateGameSettings('g1', { profitMargin: 50 } as any)).rejects.toThrow(/Margin pricing is turned off/);
     await service.setRate(130);
     await service.syncSupplier({ gameId: 'g1' });
     expect(db.packages[0]).toMatchObject({ selling_price: 250, price: 195 });

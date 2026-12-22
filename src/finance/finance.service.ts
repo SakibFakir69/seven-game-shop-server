@@ -688,7 +688,8 @@ export class FinanceService {
       const amount = Number(order.amount) || 0;
       const cost =
         order.cost_price === null || order.cost_price === undefined ? null : Number(order.cost_price) || 0;
-      const orderProfit = cost === null ? amount : amount - cost;
+      // Unknown cost: no profit is counted (never the whole price as profit).
+      const orderProfit = cost === null ? 0 : amount - cost;
       if (cost === null) uncostedOrders += 1;
       revenue += amount;
       cogs += cost ?? 0;

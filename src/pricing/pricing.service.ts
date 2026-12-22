@@ -98,9 +98,10 @@ function fallsBelowCost(
   oldCost: number,
   newCost: number | null,
 ): boolean {
-  if (pkg.pricing_mode !== 'MANUAL' || pkg.is_active === false) return false;
+  // Every price is typed by hand now, whatever an old package's mode says.
+  if (pkg.is_active === false) return false;
   const selling = numericOrNull(pkg.selling_price) ?? 0;
-  return newCost !== null && selling >= oldCost && selling < newCost;
+  return newCost !== null && selling > 0 && selling >= oldCost && selling < newCost;
 }
 
 /** Never falls back to another category: that would relink the wrong game. */
@@ -339,12 +340,12 @@ export class PricingService {
       .select('*')
       .eq('supplier_id', supplier.id);
     if (gamesError) this.fail('Load games for rate change', gamesError);
-    let recalculated = 0;
+    let costsUpdated = 0;
+    let switchedOff = 0;
     for (const game of (games ?? []) as any[]) {
-      recalculated += await this.recalculateAutoPackagesForGame(
-        this.withRate(game, rate),
-        actor,
-      );
+      const result = await this.recalculateAutoPackagesForGame(this.withRate(game, rate), actor);
+      costsUpdated += result.costsUpdated;
+      switchedOff += result.switchedOff;
     }
 
     await this.logHistory({
@@ -354,9 +355,9 @@ export class PricingService {
       actorId: this.actorId(actor),
       oldValues: { usdtRate: numericOrNull(supplier.usdt_rate) },
       newValues: { usdtRate: rate },
-      metadata: { autoPackagesRecalculated: recalculated },
+      metadata: { costsUpdated, switchedOffBelowCost: switchedOff },
     });
-    return { usdtRate: rate, recalculated };
+    return { usdtRate: rate, costsUpdated, switchedOffBelowCost: switchedOff };
   }
 
   decoratePackage(pkg: any, game: any) {
@@ -369,10 +370,12 @@ export class PricingService {
     const margin = game
       ? numericOrNull(game.profit_margin)
       : numericOrNull(pkg.profit_margin);
-    const cost =
+    const rawCost =
       supplierPrice !== null && rate !== null
         ? supplierCostBdt(supplierPrice, rate)
         : null;
+    // A cost of 0 is unknown, not free: no profit is shown for it.
+    const cost = rawCost !== null && rawCost > 0 ? rawCost : null;
     // No margin pricing: prices are entered by hand.
     const suggested: number | null = null;
     void margin;
@@ -565,29 +568,14 @@ export class PricingService {
       track('supplier_game_slug', slug || null);
     }
 
-    const changesPricing =
-      dto.profitMargin !== undefined ||
-      (dto.pricingMode !== undefined && dto.pricingMode !== null);
-    if (changesPricing) this.assertGameLive(game);
-    // Without a USDT rate the margin is still saved; prices are worked out
-    // for every game as soon as the rate is set.
-
-    if (dto.profitMargin !== undefined) {
-      if (dto.profitMargin === null) {
-        track('profit_margin', null);
-      } else {
-        const margin = Number(dto.profitMargin);
-        if (!Number.isFinite(margin) || margin < 0 || margin > 1000) {
-          throw new BadRequestException(
-            'Profit margin must be between 0 and 1000 percent.',
-          );
-        }
-        track('profit_margin', margin);
-      }
-    }
-
-    if (dto.pricingMode !== undefined && dto.pricingMode !== null) {
-      track('pricing_mode', dto.pricingMode);
+    // Margin pricing is gone: every selling price is typed by hand.
+    if (
+      (dto.profitMargin !== undefined && dto.profitMargin !== null) ||
+      dto.pricingMode === 'AUTO'
+    ) {
+      throw new BadRequestException(
+        'Margin pricing is turned off. Enter each selling price by hand.',
+      );
     }
     // Active and published always move together: a game is either on sale
     // or it is not.
@@ -615,13 +603,9 @@ export class PricingService {
       updates.profit_margin !== undefined ||
       updates.pricing_mode !== undefined;
 
-    let recalculated = 0;
-    if (pricingInputsChanged) {
-      recalculated = await this.recalculateAutoPackagesForGame(
-        this.withRate(updatedGame, game.exchange_rate ?? null),
-        actor,
-      );
-    }
+    // Margins no longer set prices, so saving settings changes no package.
+    void pricingInputsChanged;
+    const recalculated = 0;
 
     const publishedChanged =
       updates.is_published !== undefined &&
@@ -653,6 +637,9 @@ export class PricingService {
       },
     });
 
+    // Turning a game on brings in its supplier packages, as on the Games page.
+    if (activeChanged && updatedGame.is_active) await this.syncOnActivate(gameId, actor);
+
     return this.getGamePricing(gameId);
   }
 
@@ -660,10 +647,15 @@ export class PricingService {
    * Recalculates only AUTO packages. MANUAL selling prices are never touched;
    * manual packages only get their BDT supplier-cost snapshot refreshed.
    */
+  /**
+   * Updates package costs from the USDT rate. Selling prices are typed by
+   * hand and never change here; a live package whose new cost is above its
+   * price is switched off so it is not sold at a loss.
+   */
   private async recalculateAutoPackagesForGame(
     game: any,
     actor?: PricingActor | null,
-  ): Promise<number> {
+  ): Promise<{ costsUpdated: number; switchedOff: number }> {
     const { data: packages, error } = await this.supabase.client
       .from('packages')
       .select('*')
@@ -671,86 +663,44 @@ export class PricingService {
     if (error) this.fail('Load packages for recalculation', error);
 
     const rate = numericOrNull(game.exchange_rate);
-    const margin = numericOrNull(game.profit_margin);
     const now = new Date().toISOString();
-    let recalculated = 0;
-    // Collected and written in a few bulk calls: one call per package made
-    // saving a margin take tens of seconds on games with hundreds of packs.
+    // Written in a few bulk calls: one call per package was slow.
     const rows: any[] = [];
-    const history: PricingHistoryInput[] = [];
     const belowCostPackages: Array<{ pkg: any; oldPrice: number; cost: number | null }> = [];
 
-    // The margin applies only to regions switched on for this game; packages
-    // of switched-off regions are hidden and keep their old values.
+    // Packages of switched-off regions are hidden and keep their old values.
     const rules = regionRulesOf(game);
     for (const pkg of (packages ?? []) as any[]) {
       if (!isSellablePackage(pkg, rules)) continue;
       const supplierPrice = numericOrNull(pkg.supplier_price);
-      if (supplierPrice === null) continue;
-      const mode: PricingMode = (pkg.pricing_mode ?? 'AUTO') === 'MANUAL' ? 'MANUAL' : 'AUTO';
-      const oldSelling = numericOrNull(pkg.selling_price) ?? 0;
+      if (supplierPrice === null || rate === null) continue;
       const oldPrice = numericOrNull(pkg.price) ?? 0;
-      const update: Record<string, unknown> = {
-        exchange_rate: rate,
-        profit_margin: margin,
-        updated_at: now,
-      };
-      const cost = rate !== null ? supplierCostBdt(supplierPrice, rate) : null;
-      if (cost !== null) update.price = cost;
-
-      // Selling prices are entered by hand; only the cost follows the rate.
-      const newSelling = oldSelling;
-      void mode;
-      void margin;
+      const cost = supplierCostBdt(supplierPrice, rate);
+      const update: Record<string, unknown> = { exchange_rate: rate, price: cost, updated_at: now };
 
       const belowCost = fallsBelowCost(pkg, oldPrice, cost);
       if (belowCost) {
         update.is_active = false;
         update.is_published = false;
       }
-
       const changed =
-        !nearlyEqual(oldSelling, newSelling) ||
-        (cost !== null && !nearlyEqual(oldPrice, cost)) ||
-        !nearlyEqual(numericOrNull(pkg.exchange_rate), rate) ||
-        !nearlyEqual(numericOrNull(pkg.profit_margin), margin);
+        !nearlyEqual(oldPrice, cost) || !nearlyEqual(numericOrNull(pkg.exchange_rate), rate);
       if (!changed) continue;
 
       rows.push({ ...pkg, ...update });
       if (belowCost) belowCostPackages.push({ pkg, oldPrice, cost });
-      if (!nearlyEqual(oldSelling, newSelling)) {
-        history.push({
-          gameId: game.id,
-          packageId: pkg.id,
-          supplierId: pkg.supplier_id ?? null,
-          action: 'auto_price_recalculated',
-          source: 'admin',
-          actorId: this.actorId(actor),
-          oldValues: { sellingPrice: oldSelling, price: oldPrice },
-          newValues: { sellingPrice: newSelling, price: cost ?? oldPrice },
-          metadata: {
-            packageName: pkg.name,
-            supplierProductKey: pkg.supplier_product_key ?? null,
-            exchangeRate: rate,
-            profitMargin: margin,
-            supplierPrice,
-            reason: 'game_pricing_settings_updated',
-          },
-        });
-      }
     }
 
     for (let i = 0; i < rows.length; i += 200) {
       const { error: upsertError } = await this.supabase.client
         .from('packages')
         .upsert(rows.slice(i, i + 200), { onConflict: 'id' });
-      if (upsertError) this.fail('Recalculate package pricing', upsertError);
+      if (upsertError) this.fail('Update package costs', upsertError);
     }
     for (const item of belowCostPackages) {
       await this.logBelowCost(item.pkg, item.oldPrice, item.cost, 'admin', actor);
     }
-    await this.logHistoryMany(history);
-    return recalculated;
+    return { costsUpdated: rows.length, switchedOff: belowCostPackages.length };
   }
 
 
@@ -1648,7 +1598,13 @@ export class PricingService {
       this.fail('Create game', error);
     }
     const gameId = (created as any).id as string;
-    return this.linkSupplierGame(gameId, slug, actor);
+    try {
+      return await this.linkSupplierGame(gameId, slug, actor);
+    } catch (err) {
+      // Never leave a half-added game behind: the admin can simply retry.
+      await this.supabase.client.from('games').delete().eq('id', gameId);
+      throw err;
+    }
   }
 
   /**
@@ -1928,7 +1884,7 @@ export class PricingService {
       if (this.recharge.isConfigured() && (game.supplier_id || game.supplier_game_slug)) {
         sync = await this.syncSupplier({ gameId }, actor).catch(() => null);
       }
-      await this.recalculateAutoPackagesForGame(await this.fetchGameRow(gameId), actor);
+      await this.recalculateAutoPackagesForGame(await this.fetchGameRow(gameId), actor).then(() => undefined);
     }
     return { ...(await this.supplierRegions(gameId)), sync };
   }
@@ -2044,18 +2000,11 @@ export class PricingService {
               g.supplier_id === supplier.id &&
               g.supplier_game_slug?.toLowerCase() === categorySlug,
           );
-          const sameSlug = gameList.find((g) => g.slug === categorySlug);
-          if (
-            !linked &&
-            sameSlug?.supplier_id === supplier.id &&
-            sameSlug.supplier_game_slug
-          ) {
-            summary.errors.push(
-              `Skipped ${category.slug}: the local game is linked to supplier game ${sameSlug.supplier_game_slug}.`,
-            );
-            continue;
-          }
-          const localGame = linked ?? sameSlug ?? null;
+          // Only games an admin added (linked) are synced. The full sync never
+          // creates or re-links games: that is done by "Add from RechargeGames"
+          // or the Supplier game card, which also set the input rules.
+          if (!linked) continue;
+          const localGame = linked;
           await this.syncCategory(
             localGame,
             category,

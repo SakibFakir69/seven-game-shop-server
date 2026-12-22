@@ -191,8 +191,8 @@ export class DashboardService {
       deliveredOrders += 1;
       sales += amount;
       if (cost === null) {
+        // Unknown cost: no profit is counted for it.
         uncostedOrders += 1;
-        grossProfit += amount;
       } else {
         cogs += cost;
         grossProfit += amount - cost;
@@ -263,10 +263,10 @@ export class DashboardService {
       if (!bucket) continue;
       const amount = Number(order.amount) || 0;
       const cost = order.cost_price === null || order.cost_price === undefined
-        ? 0
+        ? null
         : Number(order.cost_price) || 0;
       bucket.sales += amount;
-      bucket.profit += amount - cost;
+      if (cost !== null) bucket.profit += amount - cost;
     }
 
     return [...buckets.entries()]
@@ -405,11 +405,11 @@ export class DashboardService {
       const amount = Number(order.amount) || 0;
       const cost =
         order.cost_price === null || order.cost_price === undefined
-          ? 0
+          ? null
           : Number(order.cost_price) || 0;
       entry.orders += 1;
       entry.revenue += amount;
-      entry.profit += amount - cost;
+      if (cost !== null) entry.profit += amount - cost;
       gameTotals.set(order.game_id, entry);
     }
     const gameIds = [...gameTotals.keys()];

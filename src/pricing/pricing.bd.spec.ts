@@ -60,7 +60,7 @@ function setup(categories: Row[], game: Row = {}) {
 
 describe('PricingService Bangladesh-only sync', () => {
 
-  it('imports new games switched off and skips games with nothing for Bangladesh', async () => {
+  it('never adds new games on a full sync: games come only from "Add from RechargeGames"', async () => {
     const { db, service } = setup([
       { slug: 'new-game', name: 'New Game', groups: [{ slug: 'bd', products: [{ name: 'Pack', product_key: 'ng-1', price: 2 }] }] },
       { slug: 'foreign', name: 'Foreign', groups: [{ slug: 'jp', name: 'Japan', products: [{ name: 'Pack', product_key: 'fo-1', price: 2 }] }] },
@@ -68,8 +68,7 @@ describe('PricingService Bangladesh-only sync', () => {
 
     await service.syncSupplier({}, null);
 
-    const imported = db.games.find((g) => g.slug === 'new-game');
-    expect(imported).toMatchObject({ is_active: false, is_published: false });
+    expect(db.games.some((g) => g.slug === 'new-game')).toBe(false);
     expect(db.games.some((g) => g.slug === 'foreign')).toBe(false);
   });
 
@@ -91,11 +90,11 @@ describe('PricingService Bangladesh-only sync', () => {
 });
 
 describe('PricingService only prices live games', () => {
-  it('refuses margin changes and package edits for an inactive game', async () => {
+  it('refuses margins, and package edits for an inactive game', async () => {
     const { db, service } = setup([], { is_active: false, is_published: false });
     db.packages.push({ id: 'p1', game_id: 'g1', name: 'Pack', supplier_price: 1, selling_price: 0, pricing_mode: 'AUTO', is_active: false });
 
-    await expect(service.updateGameSettings('g1', { profitMargin: 20 })).rejects.toThrow(/Activate this game/);
+    await expect(service.updateGameSettings('g1', { profitMargin: 20 })).rejects.toThrow(/Margin pricing is turned off/);
     await expect(service.updatePackagePricing('p1', { isActive: true })).rejects.toThrow(/Activate this game/);
     // Switching a package off still works.
     await expect(service.updatePackagePricing('p1', { isActive: false })).resolves.toBeTruthy();

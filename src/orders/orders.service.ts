@@ -137,6 +137,8 @@ function parseNotes(notes: unknown): OrderNotes {
 
 const PRICE_VALID_MS = 24 * 60 * 60 * 1000;
 const MAX_OPEN_ORDERS = 5;
+/** Unpaid (pending) orders expire after this long. */
+export const UNPAID_ORDER_TTL_MS = 24 * 60 * 60 * 1000;
 
 function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
@@ -154,6 +156,8 @@ const SETTLED_SUPPLIER_STATUSES = [
 export interface SupplierCheck {
   /** The admin checked the supplier panel and accepts the double top-up risk. */
   supplierChecked?: boolean;
+  /** Gift card codes the admin sends by hand (orders not sent to a supplier). */
+  codes?: string;
 }
 
 /** Changing an order by hand while the supplier works can pay or top up twice. */
@@ -264,10 +268,13 @@ export class OrderService {
     if (!game || game.is_active === false || game.is_published === false) {
       throw new BadRequestException('Game is not available');
     }
-    if (game.requires_uid && !dto.playerId?.trim()) {
+    // A subscription asks for the account login, never a player ID.
+    const needsPlayer = !game.requires_account && Boolean(game.requires_uid);
+    const needsServer = !game.requires_account && Boolean(game.requires_server_id);
+    if (needsPlayer && !dto.playerId?.trim()) {
       throw new BadRequestException('Player UID is required for this game');
     }
-    if (game.requires_server_id && !dto.serverId?.trim()) {
+    if (needsServer && !dto.serverId?.trim()) {
       throw new BadRequestException('Server ID is required for this game');
     }
     if (game.requires_account) {
@@ -288,7 +295,7 @@ export class OrderService {
       }
     }
     // The client also shows a name, but only this one is trusted and stored.
-    const player = game.requires_uid
+    const player = needsPlayer
       ? await this.players?.checkPlayer(
           game,
           dto.playerId!.trim(),
@@ -324,7 +331,7 @@ export class OrderService {
           : Number(data.profit_margin),
       pricingMode: data.pricing_mode ?? null,
       username: player?.username ?? null,
-      delivery: game.requires_account ? 'account' : game.requires_uid ? 'player' : 'code',
+      delivery: game.requires_account ? 'account' : needsPlayer || needsServer ? 'player' : 'code',
     };
   }
 
@@ -451,7 +458,9 @@ export class OrderService {
         .from('orders')
         .select('id', { count: 'exact', head: true })
         .eq('user_id', userId)
-        .eq('status', 'pending'),
+        .eq('status', 'pending')
+        // Unpaid orders older than a day no longer count; they expire.
+        .gte('created_at', new Date(Date.now() - UNPAID_ORDER_TTL_MS).toISOString()),
       this.supabase.client
         .from('orders')
         .select('id', { count: 'exact', head: true })
@@ -472,6 +481,36 @@ export class OrderService {
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
+  }
+
+  /**
+   * Closes orders the customer never paid for (still pending after a day) and
+   * erases any subscription login they held. Run by the daily job.
+   */
+  async expireUnpaid(): Promise<{ expired: number }> {
+    const cutoff = new Date(Date.now() - UNPAID_ORDER_TTL_MS).toISOString();
+    const { data: stale, error } = await this.supabase.client
+      .from('orders')
+      .select('id, notes')
+      .eq('status', 'pending')
+      .lt('created_at', cutoff)
+      .limit(500);
+    if (error) this.fail('Find unpaid orders', error);
+    let expired = 0;
+    const now = new Date().toISOString();
+    for (const order of (stale ?? []) as any[]) {
+      const notes = { ...parseNotes(order.notes), rejectionReason: 'Not paid in time', expired: true };
+      const { data, error: updateError } = await this.supabase.client
+        .from('orders')
+        .update({ status: 'rejected', notes: JSON.stringify(notes), account_login_enc: null, updated_at: now })
+        .eq('id', order.id)
+        .eq('status', 'pending')
+        .select('id')
+        .maybeSingle();
+      if (updateError) this.fail('Expire unpaid order', updateError);
+      if (data) expired += 1;
+    }
+    return { expired };
   }
 
   /** Step 2: customer sends money, then submits the transaction ID */
@@ -1058,8 +1097,20 @@ export class OrderService {
     }
     assertSupplierSettled(existing, options, ['delivered']);
 
+    // A gift card delivered by hand needs its code, or the customer gets
+    // "your code is ready" with nothing to see.
+    const handCodes = (options.codes ?? '').trim();
+    const needsHandCode =
+      parseNotes(existing.notes).delivery === 'code' &&
+      !existing.supplier_product_key &&
+      !existing.supplier_delivery_note;
+    if (needsHandCode && !handCodes) {
+      throw new BadRequestException('Enter the gift card code to send to the customer.');
+    }
+
     const now = new Date().toISOString();
     let query = this.updateUnchanged(existing, {
+      ...(handCodes && !existing.supplier_product_key ? { supplier_delivery_note: handCodes } : {}),
       status: 'delivered',
       completed_at: now,
       updated_at: now,

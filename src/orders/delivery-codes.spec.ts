@@ -33,3 +33,27 @@ describe('delivered notification', () => {
     ).toBe('Subscription activated');
   });
 });
+
+describe('gift card codes kept and sent by hand', () => {
+  it('keeps the codes of every part of an order, without repeats', async () => {
+    const { mergeDeliveryNotes } = await import('../pricing/supplier-orders.service.js');
+    expect(mergeDeliveryNotes('AAAA', 'BBBB\nAAAA')).toBe('AAAA\nBBBB');
+    expect(mergeDeliveryNotes(null, '  ')).toBeNull();
+  });
+
+  it('needs the code when an admin delivers a gift card by hand', async () => {
+    const { createFakeSupabase } = await import('../testing/fake-supabase.js');
+    const { OrderService } = await import('./orders.service.js');
+    const data: any = {
+      orders: [
+        { id: 'o1', status: 'confirmed', user_id: 'u1', player_id: null, refund_status: 'none', notes: JSON.stringify({ delivery: 'code' }) },
+      ],
+      order_audit_logs: [],
+      notifications: [],
+    };
+    const service = new OrderService(createFakeSupabase(data) as any);
+    await expect(service.markDelivered('o1', 'admin')).rejects.toThrow(/gift card code/);
+    await service.markDelivered('o1', 'admin', { codes: 'GIFT-123' });
+    expect(data.orders[0]).toMatchObject({ status: 'delivered', supplier_delivery_note: 'GIFT-123' });
+  });
+});

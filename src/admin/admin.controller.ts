@@ -33,6 +33,14 @@ export class SupplierCheckDto {
   supplierChecked?: boolean;
 }
 
+export class DeliverOrderDto extends SupplierCheckDto {
+  /** Gift card codes sent by hand, one per line; shown to the customer. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  codes?: string;
+}
+
 export class OrderActionDto extends SupplierCheckDto {
   @IsOptional()
   @IsString()
@@ -165,13 +173,13 @@ export class AdminOrderController {
   deliver(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Req() req: any,
-    @Body() body?: SupplierCheckDto,
+    @Body() body?: DeliverOrderDto,
   ) {
     const actor = actorFrom(req);
     return this.orders.markDelivered(
       id,
       actor.id,
-      { supplierChecked: body?.supplierChecked },
+      { supplierChecked: body?.supplierChecked, codes: body?.codes },
       actor.role,
     );
   }

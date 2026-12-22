@@ -92,7 +92,7 @@ describe('PricingService USDT rate change', () => {
 
     const result = await service.setRate(150, { id: 'admin-1' });
 
-    expect(result).toEqual({ usdtRate: 150, recalculated: 0 });
+    expect(result).toEqual({ usdtRate: 150, costsUpdated: 1, switchedOffBelowCost: 1 });
     expect(db.suppliers[0].usdt_rate).toBe(150);
     expect(pkg).toMatchObject({ price: 150, selling_price: 110, is_active: false, is_published: false });
     expect(db.pricing_history.some((row) => row.action === 'package_deactivated_below_cost')).toBe(true);
