@@ -54,7 +54,8 @@ export interface RechargeGamesCatalog {
 export interface RechargeGamesOrderPayload {
   product: string;
   product_key: string;
-  player_id: string;
+  /** Required for top-ups; gift cards and code-delivered packs have none. */
+  player_id?: string;
   server_id?: string;
   region?: string;
   quantity: number;

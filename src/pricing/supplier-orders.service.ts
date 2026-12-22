@@ -136,6 +136,17 @@ function wasRefused(error: unknown): boolean {
 
 @Injectable()
 export class SupplierOrdersService {
+
+  /** Top-ups need a player ID; gift cards (games without one) do not. */
+  private async gameNeedsPlayerId(gameId: string | null | undefined): Promise<boolean> {
+    if (!gameId) return true;
+    const { data } = await this.supabase.client
+      .from('games')
+      .select('requires_uid')
+      .eq('id', gameId)
+      .maybeSingle();
+    return data?.requires_uid !== false;
+  }
   private readonly logger = new Logger(SupplierOrdersService.name);
 
   constructor(
@@ -248,7 +259,8 @@ export class SupplierOrdersService {
         'Order must be confirmed before submitting the supplier top-up.',
       );
     }
-    if (!order.player_id) {
+    // Gift cards and other code-delivered packs need no player ID.
+    if (!order.player_id && (await this.gameNeedsPlayerId(order.game_id))) {
       throw new BadRequestException('Order has no player ID for supplier top-up.');
     }
     if (!this.recharge.isConfigured()) {
@@ -286,7 +298,7 @@ export class SupplierOrdersService {
     const payload = {
       product: packageName,
       product_key: String(order.supplier_product_key),
-      player_id: String(order.player_id),
+      player_id: order.player_id ? String(order.player_id) : undefined,
       server_id:
         notes.serverId !== undefined && notes.serverId !== null && String(notes.serverId).trim()
           ? String(notes.serverId).trim()
@@ -1008,7 +1020,7 @@ export class SupplierOrdersService {
     if (order.refund_status === 'refunded') {
       throw new ConflictException('This order has already been refunded.');
     }
-    if (!order.supplier_id || !order.supplier_product_key || !order.player_id) {
+    if (!order.supplier_id || !order.supplier_product_key) {
       throw new BadRequestException(
         'This order is not linked to a supplier product, so it cannot be retried automatically.',
       );

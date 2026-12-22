@@ -8,10 +8,12 @@ export type OrderEvent =
 /** Customer-facing text. Never include supplier errors or admin details. */
 export function orderNotification(
   event: OrderEvent,
-  order: { id: string; order_number?: string | null },
+  order: { id: string; order_number?: string | null; player_id?: string | null },
   detail?: string | null,
 ) {
   const name = `Order ${order.order_number ?? ''}`.trim();
+  // An order with no player ID is a gift card: its code waits on the order.
+  const isCode = 'player_id' in order && !order.player_id;
   const texts: Record<OrderEvent, [string, string]> = {
     confirmed: [
       'Payment confirmed',
@@ -21,7 +23,9 @@ export function orderNotification(
       'Payment rejected',
       `${name}: ${detail || 'your payment could not be verified'}. Contact support if you think this is a mistake.`,
     ],
-    delivered: ['Top-up delivered', `${name} has been delivered.`],
+    delivered: isCode
+      ? ['Your code is ready', `${name}: open My Orders to see and copy your code.`]
+      : ['Top-up delivered', `${name} has been delivered.`],
     refunded: [
       'Refund sent',
       `${name}: ${detail || 'your refund'} has been sent back to you.`,

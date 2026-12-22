@@ -213,4 +213,23 @@ describe('extra regions per game', () => {
       MLBB_GROUPS.pop();
     }
   });
+
+  it('adds a gift card with no player ID, and refuses subscriptions', async () => {
+    const { db, service } = setup();
+    db.games = [];
+    const catalog = {
+      currency: 'USDT',
+      categories: [
+        { slug: 'steam-us', name: 'Steam US', kind: 'giftcard', inputs: [], groups: [] },
+        { slug: 'crunchyroll', name: 'Crunchyroll', kind: 'topup', inputs: [{ name: 'account_email' }, { name: 'account_password' }], groups: [] },
+      ],
+    };
+    (service as any).recharge.fetchGame = async () => catalog;
+
+    await service.importSupplierGame('steam-us');
+    expect(db.games[0]).toMatchObject({ slug: 'steam-us', requires_uid: false, requires_server_id: false });
+
+    await expect(service.importSupplierGame('crunchyroll')).rejects.toThrow(/Subscriptions are not supported yet/);
+    expect(db.games.map((g) => g.slug)).toEqual(['steam-us']);
+  });
 });

@@ -167,6 +167,25 @@ describe('SupplierOrdersService.submitForOrder', () => {
     expect(db.order_audit_logs.some((log) => log.action === 'supplier_order_delivered')).toBe(true);
   });
 
+  it('sends a gift card order without a player ID and keeps its code', async () => {
+    const { db, recharge, service } = makeService({ player_id: null, notes: null, game_id: 'gc', quantity: 1 });
+    (db as any).games = [{ id: 'gc', requires_uid: false }];
+    recharge.createOrder.mockResolvedValue({ order_id: 'RG-GC', status: 'delivered', delivery_note: 'CODE-123' });
+
+    await service.submitForOrder('order-1');
+
+    const payload = recharge.createOrder.mock.calls[0][0];
+    expect(payload.player_id).toBeUndefined();
+    expect(db.orders[0]).toMatchObject({ status: 'delivered', supplier_delivery_note: 'CODE-123' });
+  });
+
+  it('still refuses a top-up order with no player ID', async () => {
+    const { db, recharge, service } = makeService({ player_id: null, game_id: 'ml' });
+    (db as any).games = [{ id: 'ml', requires_uid: true }];
+    await expect(service.submitForOrder('order-1')).rejects.toThrow(/no player ID/);
+    expect(recharge.createOrder).not.toHaveBeenCalled();
+  });
+
   it('rejects orders that are not confirmed or not supplier-linked', async () => {
     const pending = makeService({ status: 'submitted' });
     await expect(pending.service.submitForOrder('order-1')).rejects.toThrow(/confirmed/i);

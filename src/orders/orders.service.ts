@@ -503,7 +503,7 @@ export class OrderService {
     const { data, error } = await this.supabase.client
       .from('orders')
       .select(
-        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at, refund_status, refund_amount, refunded_at',
+        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at, refund_status, refund_amount, refunded_at, supplier_delivery_note',
       )
       .eq('id', id)
       .eq('user_id', userId)
@@ -512,7 +512,8 @@ export class OrderService {
     if (error) this.fail('Fetch order', error);
     if (!data) throw new NotFoundException('Order not found');
 
-    return data;
+    const { supplier_delivery_note: note, ...order } = data as any;
+    return { ...order, delivery_codes: deliveryCodes(order, note) };
   }
 
   /**
@@ -542,7 +543,7 @@ export class OrderService {
     let query = this.supabase.client
       .from('orders')
       .select(
-        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at, refund_status, refund_amount, refunded_at',
+        'id, order_number, status, product_name, player_id, quantity, amount, currency, payment_method, payment_id, sender_number, game_id, package_id, notes, created_at, updated_at, completed_at, refund_status, refund_amount, refunded_at, supplier_delivery_note',
         { count: 'exact' },
       )
       .eq('user_id', userId)
@@ -566,7 +567,10 @@ export class OrderService {
     if (error) this.fail('List customer orders', error);
 
     return {
-      data: data ?? [],
+      data: ((data ?? []) as any[]).map(({ supplier_delivery_note: note, ...order }) => ({
+        ...order,
+        delivery_codes: deliveryCodes(order, note),
+      })),
       pagination: {
         page: safePage,
         limit: safeLimit,
@@ -1162,4 +1166,21 @@ export class OrderService {
 
     return data;
   }
+}
+
+/**
+ * Gift card codes for the customer who owns the order: only once it is
+ * delivered, and only for code-delivered packs (no player ID). One per line.
+ */
+export function deliveryCodes(
+  order: { status?: string | null; player_id?: string | null; refund_status?: string | null },
+  note: unknown,
+): string[] | null {
+  if (order.status !== 'delivered' || order.player_id || order.refund_status === 'refunded') return null;
+  if (typeof note !== 'string') return null;
+  const codes = note
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return codes.length ? codes : null;
 }
