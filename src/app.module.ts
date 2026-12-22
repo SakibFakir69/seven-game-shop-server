@@ -9,6 +9,7 @@ import { AuthModule } from './auth/auth.module.js';
 import { AdminModule } from './admin/admin.module.js';
 import { AdminUsersModule } from './admin-users/admin-users.module.js';
 import { BannersModule } from './banner/banner.module.js';
+import { ReviewsModule } from './reviews/reviews.module.js';
 import { ActivityModule } from './common/activity/activity.module.js';
 import { CronModule } from './cron/cron.module.js';
 import { CouponsModule } from './coupons/coupons.module.js';
@@ -60,6 +61,7 @@ import { SupportModule } from './support/support.module.js';
 
     // Other admin modules
     BannersModule,
+    ReviewsModule,
     NotificationsModule,
     ReportsModule,
     SettingsModule,
