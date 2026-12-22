@@ -59,6 +59,8 @@ export interface SyncSummary {
   packagesOutOfStock: number;
   /** Manual packages switched off because the new cost exceeds their price. */
   packagesBelowCost: number;
+  /** Switched-off games, which get no supplier packages until turned on. */
+  skippedInactive?: number;
   errors: string[];
 }
 
@@ -110,6 +112,14 @@ function findCategory(
   return catalog.categories.find((c) => c.slug.toLowerCase() === wanted);
 }
 
+
+/** Supplier list order: top-ups, then subscriptions, then gift cards and the rest. */
+function kindRank(kind: string | undefined): number {
+  const k = (kind ?? 'topup').toLowerCase();
+  if (k === 'topup' || k === 'top-up' || k === 'top_up') return 0;
+  if (k.includes('subscri') || k.includes('membership') || k.includes('pass')) return 1;
+  return 2;
+}
 
 /** A group's region id, the way it appears in product keys. */
 function groupRegion(group: RechargeGamesGroup | undefined): string {
@@ -1183,6 +1193,13 @@ export class PricingService {
     // New packages arrive without a selling price; an admin enters it.
     const defaultMode = 'MANUAL' as PricingMode;
 
+    // Switched-off games get no supplier packages; they come in when the
+    // game is turned on.
+    if (!isGameLive(localGame)) {
+      summary.skippedInactive = (summary.skippedInactive ?? 0) + 1;
+      return;
+    }
+
     const { data: existingPackages, error: packagesError } =
       await this.supabase.client
         .from('packages')
@@ -1572,10 +1589,7 @@ export class PricingService {
           linkedTo: linked.get(c.slug.toLowerCase()) ?? null,
         };
       })
-      .sort(
-        (a, b) =>
-          Number(a.kind !== 'topup') - Number(b.kind !== 'topup') || a.name.localeCompare(b.name),
-      );
+      .sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.name.localeCompare(b.name));
     return { data };
   }
 
@@ -1618,7 +1632,13 @@ export class PricingService {
 
     const { data: created, error } = await this.supabase.client
       .from('games')
-      .insert({ name, slug, is_active: false, is_published: false })
+      .insert({
+        name,
+        slug,
+        image_url: categoryImage(category),
+        is_active: false,
+        is_published: false,
+      })
       .select('id')
       .single();
     if (error) {
@@ -1629,6 +1649,23 @@ export class PricingService {
     }
     const gameId = (created as any).id as string;
     return this.linkSupplierGame(gameId, slug, actor);
+  }
+
+  /**
+   * Brings in a game's supplier packages when it is turned on. Errors are
+   * returned, not thrown, so turning the game on never fails because of
+   * the supplier.
+   */
+  async syncOnActivate(gameId: string, actor?: PricingActor | null) {
+    try {
+      const game = await this.fetchGameRow(gameId);
+      if (!game.supplier_game_slug || !this.recharge.isConfigured()) {
+        return { sync: null, syncError: null };
+      }
+      return { sync: await this.syncSupplier({ gameId }, actor), syncError: null };
+    } catch (err) {
+      return { sync: null, syncError: err instanceof Error ? err.message : 'Sync failed.' };
+    }
   }
 
   async linkSupplierGame(gameId: string, slugInput: string | null, actor?: PricingActor | null) {

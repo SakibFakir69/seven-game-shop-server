@@ -5,9 +5,10 @@ import { GamesController } from './games.controller.js';
 import { GamesPublicController } from './games.public.controller.js';
 import { GamesService } from './games.service.js';
 import { PackagesModule } from '../packages/packages.module.js';
+import { PricingModule } from '../pricing/pricing.module.js';
 
 @Module({
-  imports: [PackagesModule],
+  imports: [PackagesModule, PricingModule],
   controllers: [
     GamesController,
     GamesPublicController,

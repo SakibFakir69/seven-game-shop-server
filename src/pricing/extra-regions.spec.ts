@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { createFakeSupabase, type Row } from '../testing/fake-supabase.js';
 import { isSellablePackage, packageRegion } from './package-region.js';
+import { GamesService } from '../games/games.service.js';
 import { PricingService } from './pricing.service.js';
 import type { RechargeGamesClient } from './rechargegames.client.js';
 
@@ -171,8 +172,19 @@ describe('extra regions per game', () => {
         is_published: false,
         requires_server_id: true,
       });
+      // A switched-off game gets no packages until it is turned on.
+      expect(db.packages).toHaveLength(0);
+
+      const games = new GamesService(createFakeSupabase(db), service);
+      const activated = await games.setActive(db.games[0].id, true);
+      expect(activated).toMatchObject({ is_active: true, packages_imported: 1, sync_error: null });
       expect(db.packages).toHaveLength(1);
       expect(db.packages[0]).toMatchObject({ game_id: db.games[0].id, selling_price: 0, is_active: false, price: 120 });
+
+      // Still hidden from customers until a package is priced and on.
+      expect(await games.findActive()).toHaveLength(0);
+      Object.assign(db.packages[0], { selling_price: 150, is_active: true, is_published: true, supplier_available: true });
+      expect((await games.findActive()).map((g: any) => g.slug)).toEqual(['mobile-legends']);
     } finally {
       MLBB_GROUPS.pop();
     }
@@ -187,5 +199,18 @@ describe('extra regions per game', () => {
     const { db, service } = setup();
     db.games[0].supplier_game_slug = null;
     await expect(service.importSupplierGame('mobile-legends')).rejects.toThrow(/Link it from Pricing instead/);
+  });
+
+  it('brings no supplier packages into a switched-off game', async () => {
+    const { db, service } = setup();
+    Object.assign(db.games[0], { is_active: false, is_published: false });
+    MLBB_GROUPS.push({ slug: 'global', products: [{ name: '50 Diamonds', price: 1, product_key: 'topup/mobile-legends/global/50 Diamonds' }] });
+    try {
+      const summary = await service.syncSupplier({ gameId: 'g1' });
+      expect(summary.skippedInactive).toBe(1);
+      expect(db.packages).toHaveLength(0);
+    } finally {
+      MLBB_GROUPS.pop();
+    }
   });
 });

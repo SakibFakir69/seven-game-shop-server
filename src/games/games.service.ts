@@ -4,9 +4,11 @@ import {
   NotFoundException,
   InternalServerErrorException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 
 import { isSellablePackage, loadRegionRules } from '../pricing/package-region.js';
+import { PricingService } from '../pricing/pricing.service.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { uploadPublicImage } from '../supabase/storage.util.js';
 import { PUBLIC_PACKAGE_FIELDS } from '../packages/packages.service.js';
@@ -26,7 +28,18 @@ export const PUBLIC_GAME_FIELDS =
 export class GamesService {
   private readonly logger = new Logger(GamesService.name);
 
-  constructor(private readonly supabase: SupabaseService) {}
+  constructor(
+    private readonly supabase: SupabaseService,
+    @Optional() private readonly pricing?: PricingService,
+  ) {}
+
+  /** Turning a game on brings in its supplier packages (switched off, unpriced). */
+  private async withActivationSync(game: any) {
+    if (!this.pricing || !game?.is_active || !game.supplier_game_slug) return game;
+    const { sync, syncError } = await this.pricing.syncOnActivate(game.id);
+    if (syncError) this.logger.warn(`Sync on activate failed for ${game.slug}: ${syncError}`);
+    return { ...game, packages_imported: sync?.packagesCreated ?? 0, sync_error: syncError };
+  }
 
   private fail(action: string, error: unknown): never {
     const message =
@@ -110,7 +123,17 @@ export class GamesService {
       .order('created_at', { ascending: true });
 
     if (error) this.fail('List active games', error);
-    return data;
+    const games = (data ?? []) as any[];
+
+    // A game with nothing to buy is not shown, for example one just turned
+    // on whose prices are not set yet.
+    let counts = new Map<string, GamePackageCounts>();
+    try {
+      counts = await loadPackageCounts(this.supabase.client, games.map((g) => g.id));
+    } catch (err) {
+      this.fail('Count packages', err as any);
+    }
+    return games.filter((game) => (counts.get(game.id)?.live ?? 0) > 0);
   }
 
   async findOne(id: string) {
@@ -199,7 +222,7 @@ export class GamesService {
       this.fail('Update game', error);
     }
     if (!data) throw new NotFoundException('Game not found');
-    return data;
+    return dto.isActive === true ? this.withActivationSync(data) : data;
   }
 
   async setActive(id: string, isActive: boolean) {
@@ -217,7 +240,7 @@ export class GamesService {
 
     if (error) this.fail('Update game status', error);
     if (!data) throw new NotFoundException('Game not found');
-    return data;
+    return isActive ? this.withActivationSync(data) : data;
   }
 
   async reorder(items: GameOrderItemDto[]) {
