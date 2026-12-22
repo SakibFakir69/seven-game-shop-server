@@ -271,6 +271,10 @@ export class OrderService {
       throw new BadRequestException('Server ID is required for this game');
     }
     if (game.requires_account) {
+      // Subscriptions are sold only through RechargeGames.
+      if (!game.supplier_game_slug || !data.supplier_product_key) {
+        throw new BadRequestException('Package is not available');
+      }
       if (!dto.accountEmail?.trim() || !dto.accountPassword) {
         throw new BadRequestException(
           'Enter the email and password of the account the subscription is for.',

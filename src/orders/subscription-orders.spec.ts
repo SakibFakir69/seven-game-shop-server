@@ -13,7 +13,7 @@ function db(): Record<string, Row[]> {
   return {
     users: [{ id: 'u1', status: 'active' }],
     games: [
-      { id: 'cr', name: 'Crunchyroll', slug: 'crunchyroll', is_active: true, is_published: true, requires_uid: false, requires_server_id: false, requires_account: true, extra_regions: [], disabled_regions: [] },
+      { id: 'cr', name: 'Crunchyroll', slug: 'crunchyroll', supplier_game_slug: 'crunchyroll', is_active: true, is_published: true, requires_uid: false, requires_server_id: false, requires_account: true, extra_regions: [], disabled_regions: [] },
     ],
     packages: [
       {
@@ -109,5 +109,14 @@ describe('subscription orders', () => {
     );
     await expect(supplier.submitForOrder('o2')).rejects.toThrow(/account login for this subscription is missing/);
     expect(createOrder).not.toHaveBeenCalled();
+  });
+
+  it('sells a subscription only through RechargeGames', async () => {
+    const data = withGame(db());
+    data.games[0].supplier_game_slug = null;
+    const service = new OrderService(createFakeSupabase(data) as any);
+    await expect(
+      service.createPending({ packageId: 'p1', accountEmail: 'jane@example.com', accountPassword: 'pw' } as any, 'u1'),
+    ).rejects.toThrow(/not available/);
   });
 });

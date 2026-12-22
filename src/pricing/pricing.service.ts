@@ -1721,6 +1721,9 @@ export class PricingService {
       updates.requires_uid = requiresUid;
       updates.requires_account = requiresAccount;
       updates.requires_server_id = requiresServerId;
+    } else {
+      // Subscriptions come only from RechargeGames: unlinked, it is not one.
+      updates.requires_account = false;
     }
     const { error } = await this.supabase.client.from('games').update(updates).eq('id', gameId);
     if (error) this.fail('Link supplier game', error);

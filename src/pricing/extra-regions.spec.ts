@@ -231,5 +231,9 @@ describe('extra regions per game', () => {
 
     await service.importSupplierGame('crunchyroll');
     expect(db.games[1]).toMatchObject({ slug: 'crunchyroll', requires_uid: false, requires_account: true });
+
+    // Unlinked from RechargeGames, it is no longer a subscription.
+    await service.linkSupplierGame(db.games[1].id, null);
+    expect(db.games[1]).toMatchObject({ supplier_game_slug: null, requires_account: false });
   });
 });
