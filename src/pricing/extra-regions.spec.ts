@@ -117,4 +117,21 @@ describe('extra regions per game', () => {
     expect(db.games[0]).toMatchObject({ supplier_game_slug: null, supplier_id: null });
     expect(result.sync).toBeNull();
   });
+
+  it('refuses a margin change with a clear message when no USDT rate is set', async () => {
+    const { db, service } = setup();
+    db.suppliers[0].usdt_rate = null;
+    await expect(service.updateGameSettings('g1', { profitMargin: 12 } as any)).rejects.toThrow(/USDT to BDT rate/);
+  });
+
+  it('recalculates every auto price and profit in bulk after a margin change', async () => {
+    const { db, service } = setup(['indonesia']);
+    await service.syncSupplier({ gameId: 'g1' });
+    const result = await service.updateGameSettings('g1', { profitMargin: 20 } as any);
+    const pkg = result.packages[0];
+    expect(pkg.supplier_cost_bdt).toBe(180);
+    expect(pkg.selling_price).toBe(216);
+    expect(pkg.expected_profit_bdt).toBe(36);
+    expect(db.packages[0].selling_price).toBe(216);
+  });
 });

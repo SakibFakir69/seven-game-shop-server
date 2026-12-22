@@ -188,6 +188,26 @@ export class PricingService {
     return actor?.id ?? null;
   }
 
+  /** Writes many history rows in a few calls instead of one per row. */
+  private async logHistoryMany(inputs: PricingHistoryInput[]): Promise<void> {
+    for (let i = 0; i < inputs.length; i += 500) {
+      const { error } = await this.supabase.client.from('pricing_history').insert(
+        inputs.slice(i, i + 500).map((input) => ({
+          game_id: input.gameId ?? null,
+          package_id: input.packageId ?? null,
+          supplier_id: input.supplierId ?? null,
+          action: input.action,
+          source: input.source ?? 'admin',
+          actor_id: input.actorId ?? null,
+          old_values: input.oldValues ?? {},
+          new_values: input.newValues ?? {},
+          metadata: input.metadata ?? {},
+        })),
+      );
+      if (error) this.logger.warn(`Pricing history log failed: ${error.message}`);
+    }
+  }
+
   private async logHistory(input: PricingHistoryInput): Promise<void> {
     const { error } = await this.supabase.client
       .from('pricing_history')
@@ -542,6 +562,11 @@ export class PricingService {
       dto.profitMargin !== undefined ||
       (dto.pricingMode !== undefined && dto.pricingMode !== null);
     if (changesPricing) this.assertGameLive(game);
+    if (changesPricing && numericOrNull(game.exchange_rate) === null) {
+      throw new BadRequestException(
+        'Set the USDT to BDT rate first (Pricing, top of the page). Without it no selling price or profit can be worked out.',
+      );
+    }
 
     if (dto.profitMargin !== undefined) {
       if (dto.profitMargin === null) {
@@ -645,6 +670,11 @@ export class PricingService {
     const margin = numericOrNull(game.profit_margin);
     const now = new Date().toISOString();
     let recalculated = 0;
+    // Collected and written in a few bulk calls: one call per package made
+    // saving a margin take tens of seconds on games with hundreds of packs.
+    const rows: any[] = [];
+    const history: PricingHistoryInput[] = [];
+    const belowCostPackages: Array<{ pkg: any; oldPrice: number; cost: number | null }> = [];
 
     for (const pkg of (packages ?? []) as any[]) {
       const supplierPrice = numericOrNull(pkg.supplier_price);
@@ -680,17 +710,10 @@ export class PricingService {
         !nearlyEqual(numericOrNull(pkg.profit_margin), margin);
       if (!changed) continue;
 
-      const { error: updateError } = await this.supabase.client
-        .from('packages')
-        .update(update)
-        .eq('id', pkg.id);
-      if (updateError) this.fail('Recalculate package pricing', updateError);
-      if (belowCost) {
-        await this.logBelowCost(pkg, oldPrice, cost, 'admin', actor);
-      }
-
+      rows.push({ ...pkg, ...update });
+      if (belowCost) belowCostPackages.push({ pkg, oldPrice, cost });
       if (mode === 'AUTO' && !nearlyEqual(oldSelling, newSelling)) {
-        await this.logHistory({
+        history.push({
           gameId: game.id,
           packageId: pkg.id,
           supplierId: pkg.supplier_id ?? null,
@@ -710,8 +733,20 @@ export class PricingService {
         });
       }
     }
+
+    for (let i = 0; i < rows.length; i += 200) {
+      const { error: upsertError } = await this.supabase.client
+        .from('packages')
+        .upsert(rows.slice(i, i + 200), { onConflict: 'id' });
+      if (upsertError) this.fail('Recalculate package pricing', upsertError);
+    }
+    for (const item of belowCostPackages) {
+      await this.logBelowCost(item.pkg, item.oldPrice, item.cost, 'admin', actor);
+    }
+    await this.logHistoryMany(history);
     return recalculated;
   }
+
 
   private async logBelowCost(
     pkg: any,

@@ -134,7 +134,7 @@ function makeDb(): FakeDb {
 /** Minimal chainable Supabase query mock backed by in-memory arrays. */
 function createSupabase(db: FakeDb): SupabaseService {
   function from(table: keyof FakeDb) {
-    let mode: 'select' | 'insert' | 'update' = 'select';
+    let mode: 'select' | 'insert' | 'update' | 'upsert' = 'select';
     let payload: Row | Row[] | null = null;
     const filters: Array<[string, unknown]> = [];
     const orders: Array<[string, boolean]> = [];
@@ -175,6 +175,14 @@ function createSupabase(db: FakeDb): SupabaseService {
         }
         return updated;
       }
+      if (mode === 'upsert') {
+        for (const item of payload as Row[]) {
+          const existing = tableRows().find((row) => row.id === item.id);
+          if (existing) Object.assign(existing, item);
+          else tableRows().push({ ...item });
+        }
+        return [];
+      }
       let list = tableRows()
         .filter(matches)
         .map((row) => ({ ...row }));
@@ -199,6 +207,11 @@ function createSupabase(db: FakeDb): SupabaseService {
       update: (patch: Row) => {
         mode = 'update';
         payload = patch;
+        return chain;
+      },
+      upsert: (rows: Row | Row[]) => {
+        mode = 'upsert';
+        payload = Array.isArray(rows) ? rows : [rows];
         return chain;
       },
       eq: (column: string, value: unknown) => {

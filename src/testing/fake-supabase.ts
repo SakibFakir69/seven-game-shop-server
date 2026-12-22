@@ -59,6 +59,7 @@ export function createFakeSupabase(
     const orders: Array<{ column: string; ascending: boolean }> = [];
     let range: [number, number] | null = null;
     let head = false;
+    let ignoreDuplicates = false;
     let conflictKeys: string[] = [];
     const compare = (column: string, test: (value: any) => boolean) => {
       tests.push((row) => row[column] !== null && row[column] !== undefined && test(row[column]));
@@ -108,8 +109,10 @@ export function createFakeSupabase(
       }
       if (mode === 'upsert') {
         for (const item of payload as Row[]) {
-          const exists = tableRows().some((row) => conflictKeys.every((key) => row[key] === item[key]));
-          if (!exists) tableRows().push({ ...item });
+          const existing = tableRows().find((row) => conflictKeys.every((key) => row[key] === item[key]));
+          if (!existing) tableRows().push({ ...item });
+          // Like Supabase: a conflict updates the row unless duplicates are ignored.
+          else if (!ignoreDuplicates) Object.assign(existing, item);
         }
         return { data: null, error: null };
       }
@@ -140,8 +143,9 @@ export function createFakeSupabase(
         head = selectOptions?.head === true;
         return chain;
       },
-      upsert: (rows: Row | Row[], upsertOptions: { onConflict: string }) => {
+      upsert: (rows: Row | Row[], upsertOptions: { onConflict: string; ignoreDuplicates?: boolean }) => {
         mode = 'upsert';
+        ignoreDuplicates = upsertOptions.ignoreDuplicates === true;
         payload = Array.isArray(rows) ? rows : [rows];
         conflictKeys = upsertOptions.onConflict.split(',');
         return chain;
