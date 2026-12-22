@@ -44,7 +44,7 @@ describe('package region', () => {
 describe('PackagesService.listByGame', () => {
   const db = () => ({
     games: [
-      { id: 'g1', name: 'MLBB', slug: 'mlbb', is_active: true, display_order: 1 },
+      { id: 'g1', name: 'MLBB', slug: 'mlbb', is_active: true, is_published: true, display_order: 1 },
       { id: 'g2', name: 'PUBG', slug: 'pubg', is_active: false, display_order: 2 },
     ],
     packages: [
@@ -71,5 +71,23 @@ describe('PackagesService.listByGame', () => {
       ['g1', ['p1', 'p3']],
       ['g2', ['p4']],
     ]);
+  });
+});
+
+describe('package counts shared by the admin pages', () => {
+  it('counts only sellable packages, and live ones apart', async () => {
+    const { countPackages } = await import('../packages/package-stats.js');
+    const counts = countPackages(
+      [
+        { game_id: 'g1', region: 'Bangladesh', is_active: true, is_published: true, supplier_available: true, selling_price: 120 },
+        { game_id: 'g1', region: 'Global', is_active: true, supplier_available: false, selling_price: 120 },
+        { game_id: 'g1', region: 'Global', is_active: false, selling_price: 0 },
+        { game_id: 'g1', region: 'Indonesia', is_active: true, selling_price: 90 },
+        { game_id: 'g2', region: 'Indonesia', is_active: true, is_published: true, selling_price: 90 },
+      ],
+      new Map([['g2', ['indonesia']]]),
+    );
+    expect(counts.get('g1')).toEqual({ total: 3, active: 2, live: 1 });
+    expect(counts.get('g2')).toEqual({ total: 1, active: 1, live: 1 });
   });
 });

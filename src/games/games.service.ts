@@ -10,6 +10,11 @@ import { isSellablePackage, loadExtraRegions } from '../pricing/package-region.j
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { uploadPublicImage } from '../supabase/storage.util.js';
 import { PUBLIC_PACKAGE_FIELDS } from '../packages/packages.service.js';
+import {
+  emptyCounts,
+  loadPackageCounts,
+  type GamePackageCounts,
+} from '../packages/package-stats.js';
 import { CreateGameDto } from './dto/create-game.dto.js';
 import { UpdateGameDto } from './dto/update-game.dto.js';
 import { GameOrderItemDto } from './dto/reorder-games.dto.js';
@@ -75,7 +80,24 @@ export class GamesService {
       .order('created_at', { ascending: false });
 
     if (error) this.fail('List games', error);
-    return data;
+    const games = (data ?? []) as any[];
+
+    // Same package counts as the Packages and Pricing pages.
+    let counts = new Map<string, GamePackageCounts>();
+    try {
+      counts = await loadPackageCounts(this.supabase.client, games.map((g) => g.id));
+    } catch (err) {
+      this.fail('Count packages', err as any);
+    }
+    return games.map((game) => {
+      const c = counts.get(game.id) ?? emptyCounts();
+      return {
+        ...game,
+        package_count: c.total,
+        active_package_count: c.active,
+        live_package_count: c.live,
+      };
+    });
   }
 
   async findActive() {

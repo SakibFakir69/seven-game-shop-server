@@ -254,7 +254,10 @@ export class PackagesService {
       .select('id, name, slug, image_url, is_active, is_published, display_order')
       .order('display_order', { ascending: true })
       .order('name', { ascending: true });
-    if (!options.includeInactive) gamesQuery = gamesQuery.eq('is_active', true);
+    // "Active" means on sale: active and published, as on the Games page.
+    if (!options.includeInactive) {
+      gamesQuery = gamesQuery.eq('is_active', true).eq('is_published', true);
+    }
     const { data: games, error: gamesError } = await gamesQuery;
     if (gamesError) this.fail('List games', gamesError);
 
@@ -290,7 +293,9 @@ export class PackagesService {
 
     const data = ((games ?? []) as any[])
       .map((game) => ({ game, packages: byGame.get(game.id) ?? [] }))
-      .filter((row) => row.packages.length > 0 || (!search && options.includeInactive));
+      // Every active game is listed, even with no packages yet, so this page
+      // shows the same games as the Games page.
+      .filter((row) => row.packages.length > 0 || !search);
     return {
       data,
       totals: {

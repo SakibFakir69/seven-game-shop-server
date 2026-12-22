@@ -375,7 +375,7 @@ export class PricingService {
       this.supabase.client
         .from('packages')
         .select(
-          'id, game_id, is_active, is_published, selling_price, pricing_mode, supplier_available, supplier_id, supplier_product_key, supplier_synced_at, display_order',
+          'id, game_id, name, region, package_identifier, is_active, is_published, selling_price, pricing_mode, supplier_available, supplier_id, supplier_product_key, supplier_synced_at, display_order',
         ),
       this.supabase.client.from('suppliers').select('*'),
     ]);
@@ -387,7 +387,13 @@ export class PricingService {
       (suppliersRes.data ?? []).map((s: any) => [s.id, s]),
     );
     const stats = new Map<string, Record<string, number>>();
+    // Count only the packages the shop may sell (BD, global, or an allowed
+    // region), the same rule as the Games and Packages pages.
+    const extraByGame = new Map<string, string[]>(
+      ((gamesRes.data ?? []) as any[]).map((g) => [g.id, extraRegionsOf(g)]),
+    );
     for (const pkg of (packagesRes.data ?? []) as any[]) {
+      if (!isSellablePackage(pkg, extraByGame.get(pkg.game_id) ?? [])) continue;
       const current = stats.get(pkg.game_id) ?? {
         total: 0,
         live: 0,
