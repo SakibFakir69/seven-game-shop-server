@@ -562,11 +562,8 @@ export class PricingService {
       dto.profitMargin !== undefined ||
       (dto.pricingMode !== undefined && dto.pricingMode !== null);
     if (changesPricing) this.assertGameLive(game);
-    if (changesPricing && numericOrNull(game.exchange_rate) === null) {
-      throw new BadRequestException(
-        'Set the USDT to BDT rate first (Pricing, top of the page). Without it no selling price or profit can be worked out.',
-      );
-    }
+    // Without a USDT rate the margin is still saved; prices are worked out
+    // for every game as soon as the rate is set.
 
     if (dto.profitMargin !== undefined) {
       if (dto.profitMargin === null) {

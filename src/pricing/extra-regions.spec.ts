@@ -118,10 +118,17 @@ describe('extra regions per game', () => {
     expect(result.sync).toBeNull();
   });
 
-  it('refuses a margin change with a clear message when no USDT rate is set', async () => {
-    const { db, service } = setup();
+  it('saves a margin without a USDT rate and prices it once the rate is set', async () => {
+    const { db, service } = setup(['indonesia']);
+    await service.syncSupplier({ gameId: 'g1' });
     db.suppliers[0].usdt_rate = null;
-    await expect(service.updateGameSettings('g1', { profitMargin: 12 } as any)).rejects.toThrow(/USDT to BDT rate/);
+    db.packages[0].selling_price = 0;
+    await service.updateGameSettings('g1', { profitMargin: 10 } as any);
+    expect(db.games[0].profit_margin).toBe(10);
+    expect(db.packages[0].selling_price).toBe(0);
+
+    await service.setRate(120);
+    expect(db.packages[0].selling_price).toBe(198);
   });
 
   it('recalculates every auto price and profit in bulk after a margin change', async () => {
