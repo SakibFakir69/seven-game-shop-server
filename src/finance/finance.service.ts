@@ -5,37 +5,49 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 
+import { fetchDeliveredOrders, saleInstant } from '../common/delivered-orders.js';
+import {
+  dhakaDate,
+  dhakaDayEnd,
+  dhakaDayStart,
+  dhakaMonth,
+  parseDhakaRange,
+} from '../common/dhaka-time.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 
 function round(value: number) {
   return Math.round(value * 100) / 100;
 }
 
-function isoDate(date: Date) {
-  return date.toISOString().slice(0, 10);
-}
-
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Accepts `YYYY-MM-DD` or a full timestamp and returns an ISO timestamp. */
-function toIsoDate(value: string, endOfDay = false): string | null {
+/**
+ * Accepts `YYYY-MM-DD` or a full timestamp and returns an ISO timestamp.
+ * A bare date is stored at noon Bangladesh time (06:00 UTC), so it is the
+ * same calendar day in UTC and in Dhaka.
+ */
+function toPurchaseTimestamp(value: string): string | null {
+  const trimmed = value.trim();
+  if (DATE_ONLY.test(trimmed)) return `${trimmed}T06:00:00.000Z`;
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+/** A filter bound: bare dates are whole Bangladesh days. */
+function toFilterBound(value: string, endOfDay = false): string | null {
   const trimmed = value.trim();
   if (DATE_ONLY.test(trimmed)) {
-    return `${trimmed}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z`;
+    return (endOfDay ? dhakaDayEnd(trimmed) : dhakaDayStart(trimmed)).toISOString();
   }
   const parsed = new Date(trimmed);
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
 function parseDateRange(from?: string, to?: string, fallbackDays = 30) {
-  const now = new Date();
-  const start = from ? new Date(from) : new Date(now.getTime() - fallbackDays * 24 * 60 * 60 * 1000);
-  const end = to ? new Date(to) : now;
+  const { start, end } = parseDhakaRange(from, to, fallbackDays);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
     throw new BadRequestException('Invalid date range');
   }
-  if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) start.setUTCHours(0, 0, 0, 0);
-  if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) end.setUTCHours(23, 59, 59, 999);
   if (start.getTime() > end.getTime()) throw new BadRequestException('`from` must be before `to`');
   return { start, end };
 }
@@ -118,12 +130,12 @@ export class FinanceService {
     const supplierFilter = filters.supplier?.trim().replace(/[^A-Za-z0-9 ._&-]/g, '');
     if (supplierFilter) query = query.ilike('supplier', `%${supplierFilter}%`);
     if (filters.from) {
-      const fromIso = toIsoDate(filters.from);
+      const fromIso = toFilterBound(filters.from);
       if (!fromIso) throw new BadRequestException('Invalid `from` date');
       query = query.gte('purchased_at', fromIso);
     }
     if (filters.to) {
-      const toIso = toIsoDate(filters.to, true);
+      const toIso = toFilterBound(filters.to, true);
       if (!toIso) throw new BadRequestException('Invalid `to` date');
       query = query.lte('purchased_at', toIso);
     }
@@ -145,7 +157,7 @@ export class FinanceService {
     if (statsResult.error) this.fail('load purchase stats', statsResult.error);
 
     const all = statsResult.data ?? [];
-    const monthPrefix = isoDate(new Date()).slice(0, 7);
+    const monthPrefix = dhakaMonth(new Date());
     const suppliers = new Set(
       all
         .map((row: any) => String(row.supplier ?? '').trim().toLowerCase())
@@ -165,7 +177,9 @@ export class FinanceService {
       stats: {
         totalPurchases: all.length,
         totalAmount: sum(all),
-        thisMonth: sum(all.filter((row: any) => String(row.purchased_at).startsWith(monthPrefix))),
+        thisMonth: sum(
+          all.filter((row: any) => row.purchased_at && dhakaMonth(row.purchased_at) === monthPrefix),
+        ),
         suppliers: suppliers.size,
       },
     };
@@ -187,7 +201,7 @@ export class FinanceService {
 
     let purchasedAt = new Date().toISOString();
     if (dto.purchasedAt) {
-      const parsed = toIsoDate(dto.purchasedAt);
+      const parsed = toPurchaseTimestamp(dto.purchasedAt);
       if (!parsed) throw new BadRequestException('Invalid purchase date');
       purchasedAt = parsed;
     }
@@ -233,7 +247,7 @@ export class FinanceService {
     if (dto.reference !== undefined) updates.reference = dto.reference?.trim() || null;
     if (dto.note !== undefined) updates.note = dto.note?.trim() || null;
     if (dto.purchasedAt !== undefined) {
-      const parsed = toIsoDate(dto.purchasedAt);
+      const parsed = toPurchaseTimestamp(dto.purchasedAt);
       if (!parsed) throw new BadRequestException('Invalid purchase date');
       updates.purchased_at = parsed;
     }
@@ -273,7 +287,7 @@ export class FinanceService {
       .limit(10000);
     if (error) this.fail('load supplier spending', error);
 
-    const monthPrefix = isoDate(new Date()).slice(0, 7);
+    const monthPrefix = dhakaMonth(new Date());
     let thisMonth = 0;
     const bySupplier = new Map<
       string,
@@ -292,7 +306,7 @@ export class FinanceService {
         entry.lastPurchaseAt = row.purchased_at;
       }
       bySupplier.set(key, entry);
-      if (String(row.purchased_at).startsWith(monthPrefix)) thisMonth += cost;
+      if (row.purchased_at && dhakaMonth(row.purchased_at) === monthPrefix) thisMonth += cost;
     }
 
     const rows = [...bySupplier.values()]
@@ -365,8 +379,7 @@ export class FinanceService {
     if (allResult.error) this.fail('load expense stats', allResult.error);
 
     const all = allResult.data ?? [];
-    const now = new Date();
-    const monthPrefix = isoDate(now).slice(0, 7);
+    const monthPrefix = dhakaMonth(new Date());
     const byCategory = new Map<string, number>();
     for (const row of all) {
       const key = row.category || 'Other';
@@ -410,7 +423,7 @@ export class FinanceService {
         payment_method: dto.paymentMethod?.trim() || null,
         vendor: dto.vendor?.trim() || null,
         reference: dto.reference?.trim() || null,
-        expense_date: dto.expenseDate || isoDate(new Date()),
+        expense_date: dto.expenseDate || dhakaDate(new Date()),
         notes: dto.notes?.trim() || null,
         created_by: actorId,
       })
@@ -577,7 +590,7 @@ export class FinanceService {
           dto.expectedReturn === undefined || dto.expectedReturn === null
             ? null
             : round(Number(dto.expectedReturn)),
-        invested_at: dto.investedAt || isoDate(new Date()),
+        invested_at: dto.investedAt || dhakaDate(new Date()),
         notes: dto.notes?.trim() || null,
         created_by: actorId,
       })
@@ -640,24 +653,19 @@ export class FinanceService {
     const { start, end } = parseDateRange(from, to, 30);
     const startIso = start.toISOString();
     const endIso = end.toISOString();
-    const startDate = isoDate(start);
-    const endDate = isoDate(end);
+    const startDate = dhakaDate(start);
+    const endDate = dhakaDate(end);
 
-    const orders: any[] = [];
-    const pageSize = 1000;
-    for (let page = 0; page < 100; page += 1) {
-      const { data, error } = await this.supabase.client
-        .from('orders')
-        .select('id, order_number, amount, cost_price, game_id, package_id, created_at, completed_at')
-        .eq('status', 'delivered')
-        .gte('created_at', startIso)
-        .lte('created_at', endIso)
-        .order('created_at', { ascending: true })
-        .range(page * pageSize, page * pageSize + pageSize - 1);
-      if (error) this.fail('load delivered orders', error);
-      orders.push(...(data ?? []));
-      if (!data || data.length < pageSize) break;
-    }
+    // A sale counts on the Bangladesh day it was delivered, so the summary,
+    // the daily chart and the expense days all use the same calendar.
+    const delivered = await fetchDeliveredOrders(
+      this.supabase.client as any,
+      'id, order_number, amount, cost_price, game_id, package_id, created_at, completed_at',
+      startIso,
+      endIso,
+    );
+    if (delivered.error) this.fail('load delivered orders', delivered.error);
+    const orders = delivered.rows;
 
     const { data: expenseRows, error: expenseError } = await this.supabase.client
       .from('expenses')
@@ -686,7 +694,8 @@ export class FinanceService {
       cogs += cost ?? 0;
       profit += orderProfit;
 
-      const day = String(order.completed_at ?? order.created_at ?? '').slice(0, 10) || 'unknown';
+      const soldAt = saleInstant(order);
+      const day = soldAt ? dhakaDate(soldAt) : 'unknown';
       const dayRow = dayTotals.get(day) ?? { revenue: 0, cogs: 0, profit: 0, expenses: 0 };
       dayRow.revenue += amount;
       dayRow.cogs += cost ?? 0;

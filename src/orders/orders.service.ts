@@ -128,6 +128,10 @@ function parseNotes(notes: unknown): OrderNotes {
 
 const PRICE_VALID_MS = 24 * 60 * 60 * 1000;
 const MAX_OPEN_ORDERS = 5;
+
+function roundMoney(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
 const MAX_ORDERS_PER_WINDOW = 15;
 const ORDER_WINDOW_MS = 10 * 60 * 1000;
 
@@ -298,9 +302,10 @@ export class OrderService {
     // Defensive clamp: class-validator already enforces 1-50, but this keeps
     // the stored totals sane if the service is ever called directly.
     const quantity = Math.min(Math.max(Math.trunc(dto.quantity ?? 1), 1), 50);
-    const totalAmount = product.price * quantity;
+    // Rounded to paisa: 86.7 × 3 is 260.09999999999997 in floating point.
+    const totalAmount = roundMoney(product.price * quantity);
     const totalCost =
-      product.costPrice === null ? null : product.costPrice * quantity;
+      product.costPrice === null ? null : roundMoney(product.costPrice * quantity);
     const orderNumber = `SGS-${Date.now()}-${randomBytes(4).toString('hex')}`;
     const nowIso = new Date().toISOString();
     const pricingSnapshot = {

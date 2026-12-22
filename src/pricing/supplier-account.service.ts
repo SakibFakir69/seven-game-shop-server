@@ -1,3 +1,4 @@
+import { dhakaMonth } from '../common/dhaka-time.js';
 import {
   BadGatewayException,
   Injectable,
@@ -132,10 +133,7 @@ export interface SpendMonth {
 const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
 
 /** `YYYY-MM` in Bangladesh time. */
-export function dhakaMonth(value: string | Date): string {
-  const time = new Date(value).getTime() + DHAKA_OFFSET_MS;
-  return new Date(time).toISOString().slice(0, 7);
-}
+export { dhakaMonth };
 
 function emptyMonth(month: string): SpendMonth {
   return {

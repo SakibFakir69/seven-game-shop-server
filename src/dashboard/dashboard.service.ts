@@ -6,6 +6,15 @@ import {
 } from '@nestjs/common';
 
 import { SupabaseService } from '../supabase/supabase.service.js';
+import { fetchDeliveredOrders, saleInstant } from '../common/delivered-orders.js';
+import {
+  dhakaDate,
+  dhakaDayEnd,
+  dhakaDayStart,
+  dhakaMonth,
+  dhakaMonthStart,
+  isDateOnly,
+} from '../common/dhaka-time.js';
 
 const ORDER_STATUSES = [
   'pending',
@@ -31,18 +40,6 @@ interface ResolvedRange {
   previousTo: Date;
 }
 
-function startOfDay(date: Date) {
-  const d = new Date(date);
-  d.setUTCHours(0, 0, 0, 0);
-  return d;
-}
-
-function endOfDay(date: Date) {
-  const d = new Date(date);
-  d.setUTCHours(23, 59, 59, 999);
-  return d;
-}
-
 function resolveRange(input: RangeInput): ResolvedRange {
   const now = new Date();
   const key = (input.range || '30d').toLowerCase();
@@ -56,8 +53,9 @@ function resolveRange(input: RangeInput): ResolvedRange {
     if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
       throw new BadRequestException('Invalid date range');
     }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(input.from)) from = startOfDay(from);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(input.to)) to = endOfDay(to);
+    // Bare dates are whole Bangladesh days.
+    if (isDateOnly(input.from)) from = dhakaDayStart(input.from.trim());
+    if (isDateOnly(input.to)) to = dhakaDayEnd(input.to.trim());
     if (from > to) throw new BadRequestException('`from` must be before `to`');
     label = `${input.from} → ${input.to}`;
   } else if (key === 'today' || key === '24h' || key === 'daily') {
@@ -70,9 +68,7 @@ function resolveRange(input: RangeInput): ResolvedRange {
     from = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
     label = 'Last 90 days';
   } else if (key === 'month') {
-    const d = new Date(now);
-    d.setUTCDate(1);
-    from = startOfDay(d);
+    from = dhakaMonthStart(now);
     label = 'This month';
   } else if (key === 'all') {
     from = new Date('2020-01-01T00:00:00.000Z');
@@ -167,6 +163,17 @@ export class DashboardService {
     return rows;
   }
 
+  private async fetchDelivered(startIso: string, endIso: string) {
+    const { rows, error } = await fetchDeliveredOrders(
+      this.supabase.client as any,
+      'id, status, amount, cost_price, game_id, created_at, completed_at',
+      startIso,
+      endIso,
+    );
+    if (error) this.fail('Fetch delivered orders', error);
+    return rows;
+  }
+
   private async revenueSummary(orders: any[]) {
     let sales = 0;
     let cogs = 0;
@@ -206,8 +213,8 @@ export class DashboardService {
     const { data, error } = await this.supabase.client
       .from('expenses')
       .select('amount')
-      .gte('expense_date', from.toISOString().slice(0, 10))
-      .lte('expense_date', to.toISOString().slice(0, 10));
+      .gte('expense_date', dhakaDate(from))
+      .lte('expense_date', dhakaDate(to));
     if (error) this.fail('Fetch expenses', error);
     return round((data ?? []).reduce((sum, row: any) => sum + (Number(row.amount) || 0), 0));
   }
@@ -230,31 +237,36 @@ export class DashboardService {
     return round((data ?? []).reduce((sum, row: any) => sum + (Number(row.amount) || 0), 0));
   }
 
-  private buildSeries(orders: any[], range: ResolvedRange) {
+  private buildSeries(orders: any[], delivered: any[], range: ResolvedRange) {
     const spanDays = (range.to.getTime() - range.from.getTime()) / (24 * 60 * 60 * 1000);
     const byMonth = spanDays > 120;
     const buckets = new Map<
       string,
       { month: boolean; orders: number; sales: number; profit: number }
     >();
-
-    for (const order of orders) {
-      const created = new Date(order.created_at);
-      if (Number.isNaN(created.getTime())) continue;
-      const key = byMonth
-        ? created.toISOString().slice(0, 7)
-        : created.toISOString().slice(0, 10);
+    const bucketFor = (at: string | null | undefined) => {
+      if (!at || Number.isNaN(new Date(at).getTime())) return null;
+      const key = byMonth ? dhakaMonth(at) : dhakaDate(at);
       const bucket = buckets.get(key) ?? { month: byMonth, orders: 0, sales: 0, profit: 0 };
-      bucket.orders += 1;
-      if (order.status === 'delivered') {
-        const amount = Number(order.amount) || 0;
-        const cost = order.cost_price === null || order.cost_price === undefined
-          ? 0
-          : Number(order.cost_price) || 0;
-        bucket.sales += amount;
-        bucket.profit += amount - cost;
-      }
       buckets.set(key, bucket);
+      return bucket;
+    };
+
+    // Orders placed that day.
+    for (const order of orders) {
+      const bucket = bucketFor(order.created_at);
+      if (bucket) bucket.orders += 1;
+    }
+    // Sales delivered that day, the same basis as the totals and Finance.
+    for (const order of delivered) {
+      const bucket = bucketFor(saleInstant(order));
+      if (!bucket) continue;
+      const amount = Number(order.amount) || 0;
+      const cost = order.cost_price === null || order.cost_price === undefined
+        ? 0
+        : Number(order.cost_price) || 0;
+      bucket.sales += amount;
+      bucket.profit += amount - cost;
     }
 
     return [...buckets.entries()]
@@ -278,7 +290,8 @@ export class DashboardService {
 
     const [
       currentOrders,
-      previousOrders,
+      currentDelivered,
+      previousDelivered,
       ordersCount,
       previousOrdersCount,
       liveCounts,
@@ -292,7 +305,8 @@ export class DashboardService {
       investments,
     ] = await Promise.all([
       this.fetchOrdersInRange(fromIso, toIso),
-      this.fetchOrdersInRange(previousFromIso, previousToIso),
+      this.fetchDelivered(fromIso, toIso),
+      this.fetchDelivered(previousFromIso, previousToIso),
       this.countOrders(fromIso, toIso),
       this.countOrders(previousFromIso, previousToIso),
       this.liveStatusCounts(),
@@ -326,8 +340,9 @@ export class DashboardService {
     if (previousNewCustomers.error) this.fail('Count previous customers', previousNewCustomers.error);
     if (totalCustomers.error) this.fail('Count customers', totalCustomers.error);
 
-    const currentRev = await this.revenueSummary(currentOrders);
-    const previousRev = await this.revenueSummary(previousOrders);
+    // Revenue counts on the day an order was delivered.
+    const currentRev = await this.revenueSummary(currentDelivered);
+    const previousRev = await this.revenueSummary(previousDelivered);
 
     const pendingOrdersLive =
       (liveCounts.pending ?? 0) + (liveCounts.submitted ?? 0) + (liveCounts.confirmed ?? 0);
@@ -384,8 +399,8 @@ export class DashboardService {
 
     // Top games from delivered orders in range.
     const gameTotals = new Map<string, { orders: number; revenue: number; profit: number }>();
-    for (const order of currentOrders) {
-      if (order.status !== 'delivered' || !order.game_id) continue;
+    for (const order of currentDelivered) {
+      if (!order.game_id) continue;
       const entry = gameTotals.get(order.game_id) ?? { orders: 0, revenue: 0, profit: 0 };
       const amount = Number(order.amount) || 0;
       const cost =
@@ -522,7 +537,7 @@ export class DashboardService {
         investments,
         uncostedOrders: currentRev.uncostedOrders,
       },
-      salesSeries: this.buildSeries(currentOrders, range),
+      salesSeries: this.buildSeries(currentOrders, currentDelivered, range),
       statusCounts: liveCounts,
       statusTotal,
       recentOrders,

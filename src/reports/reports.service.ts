@@ -6,6 +6,8 @@ import {
 } from '@nestjs/common';
 
 import { SupabaseService } from '../supabase/supabase.service.js';
+import { fetchDeliveredOrders, saleInstant } from '../common/delivered-orders.js';
+import { dhakaDate, parseDhakaRange } from '../common/dhaka-time.js';
 
 interface ProfitFilters {
   from?: string;
@@ -66,25 +68,14 @@ export class ReportsService {
   }
 
   private parseRange(from?: string, to?: string) {
-    const now = new Date();
-    const defaultFrom = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-
-    const start = from ? new Date(from) : defaultFrom;
-    const end = to ? new Date(to) : now;
-
+    // Bare dates are whole Bangladesh days.
+    const { start, end } = parseDhakaRange(from, to, 30);
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
       throw new BadRequestException('Invalid date range');
     }
-
-    // A date-only `to` should include the whole day.
-    if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
-      end.setUTCHours(23, 59, 59, 999);
-    }
-
     if (start.getTime() > end.getTime()) {
       throw new BadRequestException('`from` must be before `to`');
     }
-
     return { start, end };
   }
 
@@ -133,30 +124,21 @@ export class ReportsService {
   async profit(filters: ProfitFilters = {}) {
     const { start, end } = this.parseRange(filters.from, filters.to);
 
-    const pageSize = 1000;
-    const rows: OrderRow[] = [];
-
-    for (let page = 0; page < 100; page += 1) {
-      let query = this.supabase.client
-        .from('orders')
-        .select(
-          'id, order_number, amount, cost_price, quantity, game_id, package_id, created_at, completed_at',
-        )
-        .eq('status', 'delivered')
-        .gte('created_at', start.toISOString())
-        .lte('created_at', end.toISOString())
-        .order('created_at', { ascending: true })
-        .range(page * pageSize, page * pageSize + pageSize - 1);
-
-      if (filters.gameId) query = query.eq('game_id', filters.gameId);
-      if (filters.packageId) query = query.eq('package_id', filters.packageId);
-
-      const { data, error } = await query;
-      if (error) this.fail('Fetch delivered orders', error);
-
-      rows.push(...((data ?? []) as unknown as OrderRow[]));
-      if (!data || data.length < pageSize) break;
-    }
+    // A sale counts on the day it was delivered, matching Finance.
+    const delivered = await fetchDeliveredOrders<OrderRow>(
+      this.supabase.client as any,
+      'id, order_number, amount, cost_price, quantity, game_id, package_id, created_at, completed_at',
+      start.toISOString(),
+      end.toISOString(),
+      (query) => {
+        let narrowed = query;
+        if (filters.gameId) narrowed = narrowed.eq('game_id', filters.gameId);
+        if (filters.packageId) narrowed = narrowed.eq('package_id', filters.packageId);
+        return narrowed;
+      },
+    );
+    if (delivered.error) this.fail('Fetch delivered orders', delivered.error);
+    const rows = delivered.rows;
 
     const summary = emptyBucket();
     const byGame = new Map<string, Bucket>();
@@ -180,7 +162,8 @@ export class ReportsService {
       if (!byPackage.has(packageKey)) byPackage.set(packageKey, emptyBucket());
       this.addToBucket(byPackage.get(packageKey)!, amount, cost);
 
-      const dayKey = (row.completed_at ?? row.created_at ?? '').slice(0, 10);
+      const soldAt = saleInstant(row);
+      const dayKey = soldAt ? dhakaDate(soldAt) : '';
       if (dayKey) {
         if (!byDay.has(dayKey)) byDay.set(dayKey, emptyBucket());
         this.addToBucket(byDay.get(dayKey)!, amount, cost);
@@ -269,7 +252,7 @@ export class ReportsService {
       range: {
         from: start.toISOString(),
         to: end.toISOString(),
-        basedOn: 'order_created_at',
+        basedOn: 'delivered_at',
       },
       summary: finalizedSummary,
       byGame: gameRows,
