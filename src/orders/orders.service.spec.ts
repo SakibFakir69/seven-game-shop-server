@@ -92,6 +92,7 @@ function supabaseMock(): {
             return chain;
           },
           or: () => chain,
+          gte: () => chain,
           order: () => chain,
           range: () => chain,
           // Supabase builders are thenables — the mock mirrors that.
@@ -491,5 +492,38 @@ describe('OrderService customer notifications', () => {
     expect(userId).toBe('u1');
     expect(input.orderId).toBe('order-1');
     expect(`${input.title} ${input.message}`).toMatch(text);
+  });
+});
+
+describe('OrderService per-customer order limits', () => {
+  function build(rows: Record<string, any>[]) {
+    const db = { orders: rows, packages: [], order_audit_logs: [] as Record<string, any>[] };
+    return new OrderService(createFakeSupabase(db));
+  }
+  const dto = { packageId: '11111111-1111-4111-8111-111111111111', playerId: '123' } as CreateOrderDto;
+
+  it('refuses a sixth unpaid order', async () => {
+    const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const service = build(
+      Array.from({ length: 5 }, (_, i) => ({ id: `o${i}`, user_id: 'u1', status: 'pending', created_at: old })),
+    );
+    await expect(service.createPending(dto, 'u1')).rejects.toMatchObject({ status: 429 });
+  });
+
+  it('refuses more than 15 orders in 10 minutes', async () => {
+    const now = new Date().toISOString();
+    const service = build(
+      Array.from({ length: 15 }, (_, i) => ({ id: `o${i}`, user_id: 'u1', status: 'rejected', created_at: now })),
+    );
+    await expect(service.createPending(dto, 'u1')).rejects.toMatchObject({ status: 429 });
+  });
+
+  it('does not count other customers', async () => {
+    const now = new Date().toISOString();
+    const service = build(
+      Array.from({ length: 15 }, (_, i) => ({ id: `o${i}`, user_id: 'u2', status: 'pending', created_at: now })),
+    );
+    // Gets past the limits and fails later on the missing package instead.
+    await expect(service.createPending(dto, 'u1')).rejects.toMatchObject({ status: 400 });
   });
 });

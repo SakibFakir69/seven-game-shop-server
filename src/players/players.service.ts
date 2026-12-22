@@ -1,5 +1,7 @@
 import {
   BadRequestException,
+  HttpException,
+  HttpStatus,
   Injectable,
   InternalServerErrorException,
   Logger,
@@ -32,8 +34,12 @@ const DEFAULT_UID_RULE: UidRule = {
   hint: '4-24 letters or numbers',
 };
 
+const MAX_LOOKUPS_PER_WINDOW = 20;
+const LOOKUP_WINDOW_MS = 60_000;
+
 @Injectable()
 export class PlayersService {
+  private readonly lookups = new Map<string, { count: number; resetAt: number }>();
   private readonly logger = new Logger(PlayersService.name);
 
   constructor(
@@ -85,7 +91,30 @@ export class PlayersService {
    * an order is created. Returns the canonical game name the UI displays back
    * to the customer.
    */
+  /** Lookups cost money, so each customer gets a few per minute. */
+  private assertLookupAllowed(userId: string) {
+    const now = Date.now();
+    const entry = this.lookups.get(userId);
+    if (!entry || entry.resetAt <= now) {
+      this.lookups.set(userId, { count: 1, resetAt: now + LOOKUP_WINDOW_MS });
+      if (this.lookups.size > 5000) {
+        for (const [key, value] of this.lookups) {
+          if (value.resetAt <= now) this.lookups.delete(key);
+        }
+      }
+      return;
+    }
+    entry.count += 1;
+    if (entry.count > MAX_LOOKUPS_PER_WINDOW) {
+      throw new HttpException(
+        'Too many player checks. Please wait a minute and try again.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
   async verify(dto: VerifyPlayerDto, userId: string) {
+    if (userId) this.assertLookupAllowed(userId);
     const gameId = dto.gameId?.trim();
     const slug = dto.slug?.trim().toLowerCase();
 

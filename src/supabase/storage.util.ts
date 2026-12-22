@@ -1,4 +1,5 @@
-import { BadRequestException, InternalServerErrorException } from '@nestjs/common';
+import { dbError } from '../common/db-error.js';
+import { BadRequestException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { getSupabaseAdmin } from './supabase-admin.util.js';
 
@@ -55,11 +56,12 @@ export async function uploadPublicImage(
   const { error } = await getSupabaseAdmin()
     .storage.from(bucket)
     .upload(fileName, file.buffer, {
-      contentType: file.mimetype,
+      // The type found in the bytes, not the one the client claimed.
+      contentType: ext === 'jpg' ? 'image/jpeg' : `image/${ext}`,
       upsert: false,
     });
 
-  if (error) throw new InternalServerErrorException(error.message);
+  if (error) throw dbError(error);
 
   const { data } = getSupabaseAdmin()
     .storage.from(bucket)

@@ -120,6 +120,8 @@ function buyerRef(order: any): string {
  * timeout or crash), because the supplier may have accepted the order.
  */
 export const SUPPLIER_SUBMITTING = 'submitting';
+/** How long a running submit blocks another one for the same order. */
+const SUBMIT_LOCK_MS = 2 * 60_000;
 
 /** True when the supplier answered and clearly did not create the order. */
 function wasRefused(error: unknown): boolean {
@@ -296,16 +298,41 @@ export class SupplierOrdersService {
       test: /^(1|true|yes)$/i.test(process.env.RECHARGEGAME_TEST_MODE ?? ''),
     };
 
-    const marked = await this.supabase.client
+    // Another submit for this order may be waiting on the supplier right now
+    // (for example the automatic one after confirm). Sending a second one
+    // could top the player up twice.
+    if (
+      order.supplier_status === SUPPLIER_SUBMITTING &&
+      order.supplier_updated_at &&
+      Date.now() - new Date(order.supplier_updated_at).getTime() < SUBMIT_LOCK_MS
+    ) {
+      throw new ConflictException(
+        'This order is being sent to the supplier right now. Wait a minute, then sync it.',
+      );
+    }
+
+    // Compare-and-set on what was just read, so only one request wins.
+    let claim = this.supabase.client
       .from('orders')
-      .update({ supplier_status: SUPPLIER_SUBMITTING })
+      .update({
+        supplier_status: SUPPLIER_SUBMITTING,
+        supplier_updated_at: new Date().toISOString(),
+      })
       .eq('id', order.id)
       .eq('status', 'confirmed')
-      .is('supplier_order_id', null)
-      .select('id')
-      .maybeSingle();
-    if (marked.error || !marked.data) {
-      this.updateFailed('Start supplier submit', marked.error);
+      .is('supplier_order_id', null);
+    claim = order.supplier_status
+      ? claim.eq('supplier_status', order.supplier_status)
+      : claim.is('supplier_status', null);
+    claim = order.supplier_updated_at
+      ? claim.eq('supplier_updated_at', order.supplier_updated_at)
+      : claim.is('supplier_updated_at', null);
+    const marked = await claim.select('id').maybeSingle();
+    if (marked.error) this.updateFailed('Start supplier submit', marked.error);
+    if (!marked.data) {
+      throw new ConflictException(
+        'This order was just changed or is already being sent to the supplier. Reload it.',
+      );
     }
 
     let response: RechargeGamesBatchResult;

@@ -1,4 +1,4 @@
-import { IsOptional, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
+import { IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
 
 export class VerifyPlayerDto {
   /** Game to verify against — send either the UUID or the slug. */
@@ -22,6 +22,9 @@ export class VerifyPlayerDto {
   /** Only sent for games whose `requires_server_id` flag is on. */
   @IsOptional()
   @IsString()
-  @MaxLength(100)
+  @MaxLength(60)
+  @Matches(/^[A-Za-z0-9 ._()-]{0,60}$/, {
+    message: 'serverId may only contain letters, numbers, spaces and . _ ( ) -',
+  })
   serverId?: string;
 }

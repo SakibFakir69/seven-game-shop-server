@@ -1,11 +1,11 @@
+import { dbError } from '../common/db-error.js';
 import {
   Injectable,
-  InternalServerErrorException,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
-import { detectImageExtension } from '../common/image-type.js';
+import { detectImageExtension, IMAGE_CONTENT_TYPES } from '../common/image-type.js';
 import { getSupabaseAdmin } from '../supabase/supabase-admin.util.js';
 
 export interface BannerMetadataInput {
@@ -32,11 +32,11 @@ export class BannersService {
     const { error: uploadError } = await getSupabaseAdmin()
       .storage.from(this.bucket)
       .upload(fileName, file.buffer, {
-        contentType: file.mimetype,
+        contentType: IMAGE_CONTENT_TYPES[ext],
         upsert: false,
       });
 
-    if (uploadError) throw new InternalServerErrorException(uploadError.message);
+    if (uploadError) throw dbError(uploadError);
 
     const { data } = getSupabaseAdmin().storage.from(this.bucket).getPublicUrl(fileName);
     return data.publicUrl;
@@ -56,7 +56,7 @@ export class BannersService {
       .select()
       .single();
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     return data;
   }
 
@@ -68,7 +68,7 @@ export class BannersService {
       .order('display_order', { ascending: true })
       .order('created_at', { ascending: true });
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     return data;
   }
 
@@ -79,7 +79,7 @@ export class BannersService {
       .order('display_order', { ascending: true })
       .order('created_at', { ascending: false });
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     return data;
   }
 
@@ -103,7 +103,7 @@ export class BannersService {
       .select()
       .maybeSingle();
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     if (!data) throw new NotFoundException('Banner not found');
     return data;
   }
@@ -124,7 +124,7 @@ export class BannersService {
       .select()
       .maybeSingle();
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     if (!data) throw new NotFoundException('Banner not found');
     return data;
   }
@@ -136,7 +136,7 @@ export class BannersService {
       .eq('id', id)
       .maybeSingle();
 
-    if (fetchError) throw new InternalServerErrorException(fetchError.message);
+    if (fetchError) throw dbError(fetchError);
     if (!banner) throw new NotFoundException('Banner not found');
 
     let fileName: string | undefined;
@@ -150,7 +150,7 @@ export class BannersService {
     }
 
     const { error } = await getSupabaseAdmin().from('banners').delete().eq('id', id);
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
 
     return { deleted: true };
   }

@@ -3,6 +3,8 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  HttpException,
+  HttpStatus,
   InternalServerErrorException,
   Logger,
   Optional,
@@ -125,6 +127,9 @@ function parseNotes(notes: unknown): OrderNotes {
 }
 
 const PRICE_VALID_MS = 24 * 60 * 60 * 1000;
+const MAX_OPEN_ORDERS = 5;
+const MAX_ORDERS_PER_WINDOW = 15;
+const ORDER_WINDOW_MS = 10 * 60 * 1000;
 
 /** Supplier states in which nothing more will be topped up automatically. */
 const SETTLED_SUPPLIER_STATUSES = [
@@ -288,6 +293,7 @@ export class OrderService {
 
   /** Step 1: customer confirms what they're buying -> pending order + payment instructions */
   async createPending(dto: CreateOrderDto, userId: string) {
+    await this.assertCanOrder(userId);
     const product = await this.resolveOrderProduct(dto);
     // Defensive clamp: class-validator already enforces 1-50, but this keeps
     // the stored totals sane if the service is ever called directly.
@@ -374,6 +380,41 @@ export class OrderService {
       amount: Number(data.amount),
       status: data.status,
     };
+  }
+
+  /**
+   * Per-customer limits, counted in the database so they hold across every
+   * server instance: a few unpaid orders at a time and a cap per 10 minutes.
+   * Each order runs a player lookup, so spam costs money.
+   */
+  private async assertCanOrder(userId: string) {
+    const since = new Date(Date.now() - ORDER_WINDOW_MS).toISOString();
+    const [open, recent] = await Promise.all([
+      this.supabase.client
+        .from('orders')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .eq('status', 'pending'),
+      this.supabase.client
+        .from('orders')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .gte('created_at', since),
+    ]);
+    if (open.error) this.fail('Count open orders', open.error);
+    if (recent.error) this.fail('Count recent orders', recent.error);
+    if ((open.count ?? 0) >= MAX_OPEN_ORDERS) {
+      throw new HttpException(
+        `You already have ${MAX_OPEN_ORDERS} unpaid orders. Pay or wait for them to expire before ordering again.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if ((recent.count ?? 0) >= MAX_ORDERS_PER_WINDOW) {
+      throw new HttpException(
+        'Too many orders in a short time. Please wait a few minutes.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
   }
 
   /** Step 2: customer sends money, then submits the transaction ID */

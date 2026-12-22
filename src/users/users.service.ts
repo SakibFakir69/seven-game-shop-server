@@ -1,3 +1,4 @@
+import { dbError } from '../common/db-error.js';
 import {
   Injectable,
   InternalServerErrorException,
@@ -38,20 +39,24 @@ export interface UserGameRow {
   saved_at: string | null;
 }
 
+const PROFILE_COLUMNS =
+  'id, email, name, avatar_url, role, status, is_deleted, terms_accepted, terms_accepted_at, created_at, updated_at';
+
 @Injectable()
 export class UsersService {
   private readonly logger = new Logger(UsersService.name);
   private readonly table = 'users';
 
   async getProfile(userId: string): Promise<UserProfile> {
+    // Explicit columns: internal ones (google_id, future fields) stay private.
     const { data, error } = await getSupabaseAdmin()
       .from(this.table)
-      .select('*')
+      .select(PROFILE_COLUMNS)
       .eq('id', userId)
       .eq('is_deleted', false)
       .maybeSingle();
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     if (!data) throw new NotFoundException('User not found');
     return data;
   }
@@ -87,7 +92,7 @@ export class UsersService {
       .eq('id', userId)
       .maybeSingle();
 
-    if (fetchError) throw new InternalServerErrorException(fetchError.message);
+    if (fetchError) throw dbError(fetchError);
 
     if (existing) {
       if (existing.is_deleted) {
@@ -121,7 +126,7 @@ export class UsersService {
         .select()
         .single();
 
-      if (error) throw new InternalServerErrorException(error.message);
+      if (error) throw dbError(error);
       return data;
     }
 
@@ -142,7 +147,7 @@ export class UsersService {
       .select()
       .single();
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     return data;
   }
 
@@ -158,7 +163,7 @@ export class UsersService {
       .select()
       .maybeSingle();
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     if (!data) throw new NotFoundException('User not found');
     return data;
   }
@@ -171,7 +176,7 @@ export class UsersService {
       .eq('is_deleted', false)
       .maybeSingle();
 
-    if (error) throw new InternalServerErrorException(error.message);
+    if (error) throw dbError(error);
     if (!data) throw new NotFoundException('User not found');
     return data.role;
   }

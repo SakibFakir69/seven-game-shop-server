@@ -29,10 +29,15 @@ export interface ActivityListFilters {
 /** Activity logs, pricing history and webhook receipts are kept this long. */
 export const LOG_RETENTION_DAYS = 30;
 const PURGE_EVERY_MS = 60 * 60 * 1000;
-const PURGED_TABLES: Array<{ table: string; column: string }> = [
+const PURGED_TABLES: Array<{
+  table: string;
+  column: string;
+  /** Rows still waiting to be applied are kept. */
+  onlyProcessed?: boolean;
+}> = [
   { table: 'activity_logs', column: 'created_at' },
   { table: 'pricing_history', column: 'created_at' },
-  { table: 'supplier_webhook_events', column: 'received_at' },
+  { table: 'supplier_webhook_events', column: 'received_at', onlyProcessed: true },
 ];
 
 @Injectable()
@@ -55,11 +60,10 @@ export class ActivityService {
       if (!error) return { purged: true };
       const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
       let ok = true;
-      for (const { table, column } of PURGED_TABLES) {
-        const result = await this.supabase.client
-          .from(table)
-          .delete()
-          .lt(column, cutoff);
+      for (const { table, column, onlyProcessed } of PURGED_TABLES) {
+        let query = this.supabase.client.from(table).delete().lt(column, cutoff);
+        if (onlyProcessed) query = query.not('processed_at', 'is', null);
+        const result = await query;
         if (result.error) {
           ok = false;
           this.logger.warn(`Purge ${table} failed: ${result.error.message}`);

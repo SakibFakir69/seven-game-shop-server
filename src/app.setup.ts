@@ -79,7 +79,14 @@ export function configureApp(app: INestApplication, options: ConfigureAppOptions
     next();
   });
 
-  // Lightweight in-memory rate limit (per IP) to slow down brute-force / spam.
+  // Behind Vercel's proxy the client address is in X-Forwarded-For; trust only
+  // that one hop so req.ip is the real client and cannot be spoofed further.
+  if (process.env.VERCEL || process.env.TRUST_PROXY === 'true') {
+    app.getHttpAdapter().getInstance().set?.('trust proxy', 1);
+  }
+
+  // Lightweight in-memory rate limit (per IP, per server instance) to slow
+  // down brute force. Costly actions also have per-user limits in the database.
   const windowMs = 60_000;
   const maxRequests = 300;
   const hits = new Map<string, { count: number; resetAt: number }>();

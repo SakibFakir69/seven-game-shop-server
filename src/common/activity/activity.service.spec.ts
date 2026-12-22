@@ -1,15 +1,23 @@
 import { ActivityService, LOG_RETENTION_DAYS } from './activity.service.js';
 
 function client(rpcError: unknown) {
-  const deletes: Array<{ table: string; column: string; cutoff: string }> = [];
+  const deletes: Array<{ table: string; column: string; cutoff: string; onlyProcessed?: boolean }> = [];
   return {
     deletes,
     rpc: vi.fn().mockResolvedValue({ error: rpcError }),
     from: (table: string) => ({
       delete: () => ({
-        lt: async (column: string, cutoff: string) => {
-          deletes.push({ table, column, cutoff });
-          return { error: null };
+        lt: (column: string, cutoff: string) => {
+          const entry: (typeof deletes)[number] = { table, column, cutoff };
+          deletes.push(entry);
+          const query: any = {
+            not: (col: string, op: string, value: unknown) => {
+              entry.onlyProcessed = col === 'processed_at' && op === 'is' && value === null;
+              return query;
+            },
+            then: (resolve: any) => resolve({ error: null }),
+          };
+          return query;
         },
       }),
     }),
@@ -41,6 +49,7 @@ describe('ActivityService log retention', () => {
       'pricing_history.created_at',
       'supplier_webhook_events.received_at',
     ]);
+    expect(db.deletes.map((d) => Boolean(d.onlyProcessed))).toEqual([false, false, true]);
     const cutoff = new Date(db.deletes[0].cutoff).getTime();
     expect(Math.abs(cutoff - before)).toBeLessThan(5000);
   });

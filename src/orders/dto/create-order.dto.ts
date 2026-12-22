@@ -3,6 +3,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -16,7 +17,8 @@ export class CreateOrderDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(100)
+  @MaxLength(40)
+  @Matches(/^[A-Za-z0-9 _-]{0,40}$/, { message: 'region is not valid' })
   region?: string;
 
   @IsOptional()
@@ -27,7 +29,10 @@ export class CreateOrderDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(100)
+  @MaxLength(60)
+  @Matches(/^[A-Za-z0-9 ._()-]{0,60}$/, {
+    message: 'serverId may only contain letters, numbers, spaces and . _ ( ) -',
+  })
   serverId?: string;
 
   /** Accepted for older clients but ignored; the server looks the name up. */

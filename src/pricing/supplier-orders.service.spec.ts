@@ -683,3 +683,29 @@ describe('SupplierOrdersService customer notifications', () => {
     expect(notifyUser.mock.calls[0][1].message).not.toContain('internal supplier text');
   });
 });
+
+describe('SupplierOrdersService double submit guard', () => {
+  it('refuses a second submit while one is still waiting on the supplier', async () => {
+    const { recharge, service } = makeService({
+      supplier_status: 'submitting',
+      supplier_updated_at: new Date(Date.now() - 10_000).toISOString(),
+    });
+
+    await expect(service.submitForOrder('order-1', 'admin-1')).rejects.toMatchObject({ status: 409 });
+    expect(recharge.createOrder).not.toHaveBeenCalled();
+  });
+
+  it('lets only one of two simultaneous submits reach the supplier', async () => {
+    const { recharge, service } = makeService();
+    recharge.createOrder.mockImplementation(
+      () => new Promise(() => {}), // the supplier never answers in this test
+    );
+
+    const first = service.submitForOrder('order-1', 'admin-1');
+    const second = service.submitForOrder('order-1', 'admin-2');
+    void first.catch(() => undefined);
+
+    await expect(second).rejects.toMatchObject({ status: 409 });
+    expect(recharge.createOrder).toHaveBeenCalledTimes(1);
+  });
+});

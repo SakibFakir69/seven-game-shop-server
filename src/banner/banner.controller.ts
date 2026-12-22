@@ -22,6 +22,7 @@ import {
   IsOptional,
   IsString,
   Max,
+  Matches,
   MaxLength,
   Min,
 } from 'class-validator';
@@ -45,7 +46,7 @@ const imageUploadOptions = {
 const trim = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
 
-class CreateBannerDto {
+export class CreateBannerDto {
   @IsOptional()
   @Transform(trim)
   @IsString()
@@ -62,10 +63,14 @@ class CreateBannerDto {
   @Transform(trim)
   @IsString()
   @MaxLength(2048)
+  // A path on this site or an http(s) link; never javascript: or //host.
+  @Matches(/^(|\/(?![/\\])[^\s\\]*|https?:\/\/[^\s\\]+)$/i, {
+    message: 'linkUrl must be a path starting with / or an http(s) link',
+  })
   linkUrl?: string;
 }
 
-class UpdateBannerDto {
+export class UpdateBannerDto {
   @IsOptional()
   @Transform(trim)
   @IsString()
@@ -82,6 +87,10 @@ class UpdateBannerDto {
   @Transform(trim)
   @IsString()
   @MaxLength(2048)
+  // A path on this site or an http(s) link; never javascript: or //host.
+  @Matches(/^(|\/(?![/\\])[^\s\\]*|https?:\/\/[^\s\\]+)$/i, {
+    message: 'linkUrl must be a path starting with / or an http(s) link',
+  })
   linkUrl?: string;
 
   @IsOptional()
