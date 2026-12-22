@@ -179,8 +179,9 @@ export class GamesService {
       .eq('is_published', true)
       .eq('supplier_available', true)
       .gt('selling_price', 0)
-      .order('display_order', { ascending: true })
-      .order('created_at', { ascending: true }),
+      // Customers see packages cheapest first.
+      .order('selling_price', { ascending: true })
+      .order('display_order', { ascending: true }),
       loadRegionRules(this.supabase.client, [game.id]),
     ]);
 

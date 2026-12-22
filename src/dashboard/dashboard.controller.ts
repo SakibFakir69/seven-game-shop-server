@@ -1,10 +1,12 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
-import { IsOptional, IsString, MaxLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsIn, IsInt, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
 import { RolesGuard } from '../auth/roles.guard.js';
 import { Roles } from '../auth/roles.decorator.js';
 import { DashboardService } from './dashboard.service.js';
+import { ANALYTICS_DAYS, GameAnalyticsService } from './game-analytics.service.js';
 
 class DashboardQueryDto {
   @IsOptional()
@@ -23,6 +25,18 @@ class DashboardQueryDto {
   to?: string;
 }
 
+class GameAnalyticsQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @IsIn([...ANALYTICS_DAYS])
+  days?: number;
+
+  @IsOptional()
+  @IsUUID()
+  gameId?: string;
+}
+
 class SearchQueryDto {
   @IsOptional()
   @IsString()
@@ -34,7 +48,16 @@ class SearchQueryDto {
 @UseGuards(AuthGuard('supabase'), RolesGuard)
 @Roles('admin', 'super_admin')
 export class DashboardController {
-  constructor(private readonly dashboard: DashboardService) {}
+  constructor(
+    private readonly dashboard: DashboardService,
+    private readonly analytics: GameAnalyticsService,
+  ) {}
+
+  /** Sales per game and best-selling products, last 7 / 15 / 30 days. */
+  @Get('analytics/games')
+  gameAnalytics(@Query() query: GameAnalyticsQueryDto) {
+    return this.analytics.gameSales({ days: query.days, gameId: query.gameId });
+  }
 
   @Get('dashboard')
   overview(@Query() query: DashboardQueryDto) {
