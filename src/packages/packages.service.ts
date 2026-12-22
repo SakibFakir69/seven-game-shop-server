@@ -140,7 +140,10 @@ export class PackagesService {
   async update(id: string, dto: UpdatePackageDto) {
     const updateData: Record<string, unknown> = {};
 
-    if (dto.gameId !== undefined) updateData.game_id = dto.gameId;
+    if (dto.gameId !== undefined) {
+      await this.assertGameCanChange(id, dto.gameId);
+      updateData.game_id = dto.gameId;
+    }
     if (dto.name !== undefined) updateData.name = dto.name;
     if (dto.description !== undefined) updateData.description = dto.description || null;
     if (dto.price !== undefined) updateData.price = dto.price;
@@ -179,6 +182,26 @@ export class PackagesService {
     if (error) this.handleWriteError('Update package', error);
     if (!data) throw new NotFoundException('Package not found');
     return data;
+  }
+
+  /**
+   * A supplier package is bought for the game it was imported into: moving
+   * it to another game would charge for one game and deliver another's
+   * top-up. Only packages added by hand can change game.
+   */
+  private async assertGameCanChange(id: string, gameId: string) {
+    const { data, error } = await this.supabase.client
+      .from('packages')
+      .select('game_id, supplier_product_key')
+      .eq('id', id)
+      .maybeSingle();
+    if (error) this.fail('Fetch package', error);
+    if (!data) throw new NotFoundException('Package not found');
+    if (data.game_id !== gameId && data.supplier_product_key) {
+      throw new BadRequestException(
+        'This package comes from the supplier for its game and cannot be moved to another game.',
+      );
+    }
   }
 
   async setActive(id: string, isActive: boolean) {
