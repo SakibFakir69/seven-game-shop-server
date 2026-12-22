@@ -482,7 +482,6 @@ describe('OrderService customer notifications', () => {
     ['confirm', 'submitted', {}, /confirmed/i],
     ['reject', 'submitted', {}, /rejected/i],
     ['markDelivered', 'confirmed', {}, /delivered/i],
-    ['markFailed', 'confirmed', {}, /refund/i],
     ['markRefunded', 'failed', { refund_status: 'pending' }, /refund/i],
   ] as const)('tells the customer after %s', async (method, status, extra, text) => {
     const { notifyUser, service } = build(status, extra);
@@ -492,6 +491,22 @@ describe('OrderService customer notifications', () => {
     expect(userId).toBe('u1');
     expect(input.orderId).toBe('order-1');
     expect(`${input.title} ${input.message}`).toMatch(text);
+  });
+});
+
+describe('OrderService failure notifications', () => {
+  it('does not tell the customer when an order is marked failed', async () => {
+    const db = {
+      orders: [{ id: 'order-1', order_number: 'SGS-1', user_id: 'u1', status: 'confirmed', amount: 100, refund_status: 'none', supplier_status: null, notes: null } as Record<string, any>],
+      order_audit_logs: [] as Record<string, any>[],
+    };
+    const notifyUser = vi.fn(async (_userId: string, _input: any) => undefined);
+    const service = new OrderService(createFakeSupabase(db), undefined, undefined, { notifyUser } as any);
+
+    await service.markFailed('order-1', 'admin-1');
+
+    expect(db.orders[0].status).toBe('failed');
+    expect(notifyUser).not.toHaveBeenCalled();
   });
 });
 

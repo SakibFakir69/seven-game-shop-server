@@ -1082,7 +1082,8 @@ export class OrderService {
         ...(options.supplierChecked ? { supplierChecked: true } : {}),
       },
     });
-    await this.notifyCustomer('failed', data);
+    // No "failed" notification: the customer hears from us once the order
+    // is retried and delivered, or refunded.
 
     return data;
   }

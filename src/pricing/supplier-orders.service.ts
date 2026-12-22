@@ -762,12 +762,8 @@ export class SupplierOrdersService {
       .select('*')
       .maybeSingle();
     if (error || !updated) this.updateFailed('Mark order failed', error);
-    if (updated.status !== fromStatus) {
-      await this.notifications?.notifyUser(
-        updated.user_id,
-        orderNotification('failed', updated),
-      );
-    }
+    // Supplier failures are never sent to the customer; an admin retries or
+    // refunds the order, and the customer is told about that instead.
 
     const changed =
       order.supplier_status !== 'failed' ||

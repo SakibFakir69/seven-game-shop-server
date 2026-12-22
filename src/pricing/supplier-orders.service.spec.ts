@@ -666,7 +666,7 @@ describe('SupplierOrdersService mixed multi-part results', () => {
 });
 
 describe('SupplierOrdersService customer notifications', () => {
-  it.each([['order.delivered', /delivered/i], ['order.failed', /refund/i]])('notifies once on %s', async (type, text) => {
+  it.each([['order.delivered', /delivered/i]])('notifies once on %s', async (type, text) => {
     const db = makeDb({ user_id: 'u1', supplier_order_id: 'RG-1', supplier_order_ids: ['RG-1'], supplier_status: 'pending' });
     const recharge = makeRecharge();
     recharge.verifyWebhook.mockReturnValue({ valid: true });
@@ -681,6 +681,24 @@ describe('SupplierOrdersService customer notifications', () => {
     expect(notifyUser.mock.calls[0][0]).toBe('u1');
     expect(notifyUser.mock.calls[0][1].message).toMatch(text);
     expect(notifyUser.mock.calls[0][1].message).not.toContain('internal supplier text');
+  });
+});
+
+describe('SupplierOrdersService failure notifications', () => {
+  it('does not tell the customer when the supplier fails', async () => {
+    const db = makeDb({ user_id: 'u1', supplier_order_id: 'RG-1', supplier_order_ids: ['RG-1'], supplier_status: 'pending' });
+    const recharge = makeRecharge();
+    recharge.verifyWebhook.mockReturnValue({ valid: true });
+    const notifyUser = vi.fn(async (_userId: string, _input: any) => undefined);
+    const service = new SupplierOrdersService(createFakeSupabase(db), recharge, { notifyUser } as any);
+
+    await service.handleWebhook(
+      JSON.stringify({ type: 'order.failed', id: 'm1', data: { order_id: 'RG-1', failure_reason: 'out of stock' } }),
+      {},
+    );
+
+    expect(db.orders[0].supplier_status).toBe('failed');
+    expect(notifyUser).not.toHaveBeenCalled();
   });
 });
 
