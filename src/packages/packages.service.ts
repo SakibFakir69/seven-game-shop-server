@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 
+import { isSellablePackage } from '../pricing/package-region.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { CreatePackageDto } from './dto/create-package.dto.js';
 import { UpdatePackageDto } from './dto/update-package.dto.js';
@@ -236,7 +237,63 @@ export class PackagesService {
       .order('created_at', { ascending: true });
 
     if (error) this.fail('List packages', error);
-    return data;
+    return ((data ?? []) as any[]).filter(isSellablePackage);
+  }
+
+  /**
+   * Admin view: each game with its Bangladesh and global packages.
+   * By default only switched-on games and switched-on packages are shown.
+   */
+  async listByGame(options: { includeInactive?: boolean; search?: string } = {}) {
+    let gamesQuery = this.supabase.client
+      .from('games')
+      .select('id, name, slug, image_url, is_active, is_published, display_order')
+      .order('display_order', { ascending: true })
+      .order('name', { ascending: true });
+    if (!options.includeInactive) gamesQuery = gamesQuery.eq('is_active', true);
+    const { data: games, error: gamesError } = await gamesQuery;
+    if (gamesError) this.fail('List games', gamesError);
+
+    const gameIds = ((games ?? []) as any[]).map((g) => g.id);
+    if (gameIds.length === 0) return { data: [], totals: { games: 0, packages: 0, hiddenForeign: 0 } };
+
+    let packagesQuery = this.supabase.client
+      .from('packages')
+      .select(
+        'id, game_id, name, description, price, selling_price, currency, region, package_identifier, supplier_product_key, supplier_available, pricing_mode, is_active, is_published, display_order, created_at, updated_at',
+      )
+      .in('game_id', gameIds)
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: true });
+    if (!options.includeInactive) packagesQuery = packagesQuery.eq('is_active', true);
+    const { data: packages, error: packagesError } = await packagesQuery;
+    if (packagesError) this.fail('List packages', packagesError);
+
+    const search = options.search?.trim().toLowerCase();
+    const byGame = new Map<string, any[]>();
+    let hiddenForeign = 0;
+    for (const pkg of (packages ?? []) as any[]) {
+      if (!isSellablePackage(pkg)) {
+        hiddenForeign += 1;
+        continue;
+      }
+      if (search && !String(pkg.name ?? '').toLowerCase().includes(search)) continue;
+      const list = byGame.get(pkg.game_id) ?? [];
+      list.push(pkg);
+      byGame.set(pkg.game_id, list);
+    }
+
+    const data = ((games ?? []) as any[])
+      .map((game) => ({ game, packages: byGame.get(game.id) ?? [] }))
+      .filter((row) => row.packages.length > 0 || (!search && options.includeInactive));
+    return {
+      data,
+      totals: {
+        games: data.length,
+        packages: data.reduce((sum, row) => sum + row.packages.length, 0),
+        hiddenForeign,
+      },
+    };
   }
 
   async remove(id: string) {

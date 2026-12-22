@@ -50,6 +50,18 @@ export class PackagesController {
     });
   }
 
+  /** Games with their Bangladesh and global packages, active only by default. */
+  @Get('by-game')
+  listByGame(
+    @Query('includeInactive') includeInactive?: string,
+    @Query('search') search?: string,
+  ) {
+    return this.packagesService.listByGame({
+      includeInactive: includeInactive === 'true',
+      search: search?.slice(0, 100) || undefined,
+    });
+  }
+
   @Post('reorder')
   reorder(@Body() dto: ReorderPackagesDto) {
     return this.packagesService.reorder(dto.items);

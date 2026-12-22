@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 
 import { randomBytes } from 'node:crypto';
+import { isSellablePackage } from '../pricing/package-region.js';
 import { SupabaseService } from '../supabase/supabase.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import {
@@ -229,7 +230,7 @@ export class OrderService {
     const { data, error } = await this.supabase.client
       .from('packages')
       .select(
-        'id, game_id, name, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, slug, supplier_game_slug, is_active, is_published, requires_uid, requires_server_id)',
+        'id, game_id, name, region, package_identifier, price, selling_price, is_active, is_published, supplier_available, supplier_id, supplier_product_id, supplier_product_key, supplier_price, supplier_currency, exchange_rate, profit_margin, pricing_mode, games(id, name, slug, supplier_game_slug, is_active, is_published, requires_uid, requires_server_id)',
       )
       .eq('id', dto.packageId)
       .maybeSingle();
@@ -239,7 +240,8 @@ export class OrderService {
       !data ||
       !data.is_active ||
       data.is_published === false ||
-      data.supplier_available === false
+      data.supplier_available === false ||
+      !isSellablePackage(data)
     ) {
       throw new BadRequestException('Package is not available');
     }

@@ -1,3 +1,4 @@
+import { isSellablePackage, regionVerdict } from './package-region.js';
 import {
   BadRequestException,
   Injectable,
@@ -100,8 +101,6 @@ function findCategory(
   return catalog.categories.find((c) => c.slug.toLowerCase() === wanted);
 }
 
-const BD_REGION = /(^|[^a-z])(bd|bangladesh|bangla)([^a-z]|$)/i;
-const GLOBAL_REGION = /(^|[^a-z])(global|international|world|all)([^a-z]|$)/i;
 
 function groupLabels(group: RechargeGamesGroup | undefined): string {
   return [group?.slug, group?.region, group?.name]
@@ -117,10 +116,9 @@ function groupLabels(group: RechargeGamesGroup | undefined): string {
 export function pickBangladeshGroups(
   groups: RechargeGamesGroup[],
 ): RechargeGamesGroup[] {
-  return groups.filter((g) => {
-    const labels = groupLabels(g);
-    return !labels || BD_REGION.test(labels) || GLOBAL_REGION.test(labels);
-  });
+  // A group for another country is dropped; Bangladesh, global and
+  // unlabelled groups stay, and each product is checked again on its own.
+  return groups.filter((g) => regionVerdict([groupLabels(g)]) !== 'foreign');
 }
 
 /** A storefront game is both switched on and published. */
@@ -461,9 +459,10 @@ export class PricingService {
         profit_margin: numericOrNull(game.profit_margin),
         supplier: this.supplierInfo(supplier),
       },
-      packages: ((packages ?? []) as any[]).map((pkg) =>
-        this.decoratePackage(pkg, game),
-      ),
+      // Bangladesh and global packages only.
+      packages: ((packages ?? []) as any[])
+        .filter(isSellablePackage)
+        .map((pkg) => this.decoratePackage(pkg, game)),
       supplier: this.supplierInfo(rechargeSupplier),
     };
   }
@@ -945,6 +944,11 @@ export class PricingService {
           continue;
         }
         seenInCategory.add(key);
+        if (!isSellablePackage({ region, name, supplier_product_key: key })) {
+          // Another country's package: never imported, and an existing copy
+          // is discontinued below because its key is no longer seen.
+          continue;
+        }
         const productId = String(
           product.id ?? product.product_id ?? product.sku ?? key,
         ).trim();
