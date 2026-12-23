@@ -1,4 +1,9 @@
-import { Injectable, InternalServerErrorException } from '@nestjs/common';
+import {
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 
 import { SupabaseService } from '../supabase/supabase.service.js';
 
@@ -34,9 +39,60 @@ const DEFAULTS = {
   updated_at: null as string | null,
 };
 
+export interface StoreStatus {
+  maintenance: boolean;
+  message: string | null;
+}
+
+export const DEFAULT_MAINTENANCE_MESSAGE =
+  'We are doing some maintenance and new orders are paused. Please check back soon.';
+
+/** How long a server instance reuses the maintenance flag it read. */
+const STATUS_TTL_MS = 10_000;
+
 @Injectable()
 export class SettingsService {
+  private readonly logger = new Logger(SettingsService.name);
+  private status: { value: StoreStatus; at: number } | null = null;
+
   constructor(private readonly supabase: SupabaseService) {}
+
+  /**
+   * Whether the shop is in maintenance, for the storefront and checkout.
+   * If the settings cannot be read the shop stays open: a database hiccup
+   * should not stop sales.
+   */
+  async storeStatus(): Promise<StoreStatus> {
+    if (this.status && Date.now() - this.status.at < STATUS_TTL_MS) {
+      return this.status.value;
+    }
+    const { data, error } = await this.supabase.client
+      .from('admin_settings')
+      .select('maintenance_mode, maintenance_message')
+      .eq('id', 1)
+      .maybeSingle();
+    if (error) {
+      this.logger.warn(`Maintenance flag not read: ${error.message}`);
+      return this.status?.value ?? { maintenance: false, message: null };
+    }
+    const maintenance = Boolean(data?.maintenance_mode);
+    const value: StoreStatus = {
+      maintenance,
+      message: maintenance
+        ? (data?.maintenance_message?.trim() || DEFAULT_MAINTENANCE_MESSAGE)
+        : null,
+    };
+    this.status = { value, at: Date.now() };
+    return value;
+  }
+
+  /** Stops new orders while the shop is in maintenance. */
+  async assertStoreOpen(): Promise<void> {
+    const status = await this.storeStatus();
+    if (status.maintenance) {
+      throw new ServiceUnavailableException(status.message ?? DEFAULT_MAINTENANCE_MESSAGE);
+    }
+  }
 
   async get() {
     const { data, error } = await this.supabase.client
@@ -64,6 +120,7 @@ export class SettingsService {
     if (dto.pushNotifications !== undefined) updates.push_notifications = dto.pushNotifications;
     if (dto.announcement !== undefined) updates.announcement = dto.announcement?.trim() || null;
 
+    this.status = null;
     updates.updated_by = actorId;
     updates.updated_at = new Date().toISOString();
 

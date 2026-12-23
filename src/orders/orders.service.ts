@@ -19,6 +19,7 @@ import {
   type OrderEvent,
 } from '../notifications/order-messages.js';
 import { PlayersService } from '../players/players.service.js';
+import { SettingsService } from '../settings/settings.service.js';
 import { SupplierOrdersService } from '../pricing/supplier-orders.service.js';
 import { customerDelivery } from './order-delivery.js';
 import {
@@ -220,6 +221,7 @@ export class OrderService {
     @Optional() private readonly supplierOrders?: SupplierOrdersService,
     @Optional() private readonly players?: PlayersService,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly settings?: SettingsService,
   ) {}
 
   private async notifyCustomer(
@@ -366,6 +368,8 @@ export class OrderService {
 
   /** Step 1: customer confirms what they're buying -> pending order + payment instructions */
   async createPending(dto: CreateOrderDto, userId: string) {
+    // Maintenance pauses new orders; orders already placed can still be paid.
+    await this.settings?.assertStoreOpen();
     // The per-customer limits and the package lookup run together; a limit
     // error still wins over a package error.
     const [limits, lookup] = await Promise.allSettled([
