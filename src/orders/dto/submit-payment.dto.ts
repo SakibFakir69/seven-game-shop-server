@@ -20,12 +20,18 @@ export class SubmitPaymentDto {
   })
   senderNumber!: string;
 
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  // bKash and Nagad transaction IDs are letters and digits only. Anything
+  // else ("ABC123." or "-ABC123") would slip past the duplicate check and let
+  // one payment be claimed for several orders, so it is refused, and the ID
+  // is stored in capitals so case cannot do the same.
+  @Transform(({ value }) =>
+    typeof value === 'string' ? value.trim().toUpperCase() : value,
+  )
   @IsString()
-  @MinLength(4)
-  @MaxLength(100)
-  @Matches(/^[A-Za-z0-9._-]+$/, {
-    message: 'trxId contains invalid characters',
+  @MinLength(6)
+  @MaxLength(30)
+  @Matches(/^[A-Z0-9]+$/, {
+    message: 'Transaction ID can only contain letters and numbers.',
   })
   trxId!: string;
 }

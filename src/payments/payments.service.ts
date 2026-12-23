@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 
 import { SupabaseService } from '../supabase/supabase.service.js';
-import { ORDER_STATUSES } from '../orders/orders.service.js';
+import { normalizeTrxId, ORDER_STATUSES } from '../orders/orders.service.js';
 import { CreatePaymentAccountDto } from './dto/create-payment-account.dto.js';
 import { UpdatePaymentAccountDto } from './dto/update-payment-account.dto.js';
 import { PaymentAccountOrderItemDto } from './dto/reorder-payment-accounts.dto.js';
@@ -213,7 +213,8 @@ export class PaymentsService {
 
   /** Check whether a trxId exists, and which order it belongs to. */
   async checkTrx(trxId: string) {
-    const normalized = trxId?.trim();
+    // Compare letters and digits only, so "ABC123." matches "ABC123".
+    const normalized = normalizeTrxId(trxId);
     if (!normalized) {
       throw new BadRequestException('trxId is required');
     }
@@ -226,7 +227,8 @@ export class PaymentsService {
       .select(
         'id, order_number, status, product_name, player_id, amount, currency, payment_method, payment_id, sender_number, created_at',
       )
-      .ilike('payment_id', normalized)
+      // Also finds older IDs saved with stray punctuation around them.
+      .ilike('payment_id', `%${normalized}%`)
       .limit(20);
 
     if (error) this.fail('Check transaction', error);
@@ -237,7 +239,7 @@ export class PaymentsService {
       (data ?? []).find(
         (row) =>
           typeof row.payment_id === 'string' &&
-          row.payment_id.trim().toLowerCase() === normalized.toLowerCase(),
+          normalizeTrxId(row.payment_id) === normalized,
       ) ?? null;
 
     return {
@@ -260,9 +262,7 @@ export class PaymentsService {
     const groups = new Map<string, any[]>();
     for (const row of data ?? []) {
       const key =
-        typeof row.payment_id === 'string'
-          ? row.payment_id.trim().toLowerCase()
-          : '';
+        typeof row.payment_id === 'string' ? normalizeTrxId(row.payment_id) : '';
       if (!key) continue;
       const list = groups.get(key) ?? [];
       list.push(row);

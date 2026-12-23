@@ -153,6 +153,11 @@ const CUSTOMER_NOTE_KEYS = [
   'expired',
 ] as const;
 
+/** A transaction ID as stored and compared: letters and digits, in capitals. */
+export function normalizeTrxId(value: string | null | undefined): string {
+  return String(value ?? '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+}
+
 export function customerNotes(notes: unknown): string | null {
   let parsed: any = notes;
   if (typeof parsed === 'string') {
@@ -548,7 +553,7 @@ export class OrderService {
 
   /** Step 2: customer sends money, then submits the transaction ID */
   async submitPayment(id: string, dto: SubmitPaymentDto, userId: string) {
-    const trxId = dto.trxId.trim();
+    const trxId = normalizeTrxId(dto.trxId);
     const senderNumber = dto.senderNumber.trim();
 
     if (!trxId || !senderNumber) {

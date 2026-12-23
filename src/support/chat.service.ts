@@ -33,6 +33,8 @@ interface Position {
 const PAGE_SIZE = 30;
 const POLL_LIMIT = 100;
 const MAX_MESSAGES_PER_MINUTE = 20;
+/** Photos a customer may send a day; keeps Supabase Free storage from filling. */
+const MAX_IMAGES_PER_DAY = 15;
 const IMAGE_BUCKET = 'chat-images';
 const IMAGE_LINK_SECONDS = 60 * 60;
 
@@ -93,6 +95,23 @@ export class ChatService {
         'You are sending messages too fast. Please wait a minute.',
         HttpStatus.TOO_MANY_REQUESTS,
       );
+    }
+    if (image) {
+      const { data: recent, error: imageError } = await this.supabase.client
+        .from('chat_messages')
+        .select('image_path')
+        .eq('user_id', userId)
+        .eq('sender_role', 'customer')
+        .gte('created_at', new Date(Date.now() - 24 * 60 * 60_000).toISOString())
+        .limit(500);
+      if (imageError) this.fail('Check photo limit', imageError);
+      const photos = (recent ?? []).filter((row: any) => row.image_path).length;
+      if (photos >= MAX_IMAGES_PER_DAY) {
+        throw new HttpException(
+          'You have sent the most photos allowed today. Describe the problem in text, or try again tomorrow.',
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
     }
     return this.send(userId, userId, 'customer', input, image);
   }
